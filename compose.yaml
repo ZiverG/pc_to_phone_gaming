@@ -1,0 +1,15 @@
+services:
+  lan-screen-controller:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lan-screen-controller
+    init: true
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      # Set this to the PC's Wi-Fi/Ethernet IPv4 address so the phone can reach the app.
+      PUBLIC_URL: ${PUBLIC_URL:?Set PUBLIC_URL to this PC's LAN URL before starting Compose}

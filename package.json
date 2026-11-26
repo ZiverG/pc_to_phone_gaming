@@ -1,0 +1,20 @@
+{
+  "name": "lan-screen-controller",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LAN WebRTC screen mirroring with phone touch and Bluetooth controller input.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "agent": "node host/input-agent.js",
+    "docker:up": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/start-docker.ps1"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  }
+}

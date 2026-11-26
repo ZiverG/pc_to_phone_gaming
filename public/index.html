@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#090d19" />
+    <meta name="description" content="A local WebRTC screen mirror and phone controller." />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>LAN Screen Controller</title>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="LAN Screen Controller home">
+          <span class="brand-mark" aria-hidden="true">▰</span>
+          <span>LAN<span>CAST</span></span>
+        </a>
+        <div id="connectionPill" class="connection-pill" data-state="idle"><i></i><span>Ready</span></div>
+      </header>
+
+      <section id="landing" class="landing panel">
+        <div class="hero-copy">
+          <p class="eyebrow">LOCAL • LOW LATENCY • PRIVATE</p>
+          <h1>Your PC screen.<br /><em>Your phone controls.</em></h1>
+          <p class="lede">Stream directly across your Wi-Fi and use touch controls or a Bluetooth controller paired to your phone.</p>
+        </div>
+        <div class="role-grid">
+          <button id="hostChoice" class="role-card host-card">
+            <span class="role-icon">▣</span>
+            <strong>This PC is the host</strong>
+            <small>Share this computer's screen</small>
+            <b>Start sharing <span>→</span></b>
+          </button>
+          <button id="remoteChoice" class="role-card remote-card">
+            <span class="role-icon">◎</span>
+            <strong>This phone is the remote</strong>
+            <small>View and control a paired PC</small>
+            <b>Connect to PC <span>→</span></b>
+          </button>
+        </div>
+        <p class="local-note">Both devices must be on the same trusted local network.</p>
+      </section>
+
+      <section id="hostScreen" class="screen hidden">
+        <div class="host-layout">
+          <section class="preview-panel panel">
+            <div class="panel-heading"><span class="live-dot"></span><span>PC preview</span><small id="hostCaptureStatus">Select a screen to begin</small></div>
+            <div class="video-frame host-frame"><video id="hostPreview" autoplay muted playsinline></video><div class="empty-video" id="hostEmpty">Screen sharing has not started</div></div>
+          </section>
+          <aside class="pair-panel panel">
+            <p class="eyebrow">STEP 1 — PAIR PHONE</p>
+            <h2>Open this address<br />on your phone</h2>
+            <div class="lan-address"><span id="lanAddress">Finding network address…</span><button id="copyAddress" aria-label="Copy phone address">⧉</button></div>
+            <p class="eyebrow gap">STEP 2 — ENTER CODE</p>
+            <div id="pairingCode" class="pairing-code">••••••</div>
+            <p class="pair-help">Choose “Phone remote”, then enter this code. A code appears after you select your screen.</p>
+            <button id="startBridge" class="secondary-button">Enable Windows controls</button>
+            <p class="bridge-note" id="bridgeNote">Controls are received but not injected until the Windows input agent is running.</p>
+          </aside>
+        </div>
+        <div class="host-toolbar panel">
+          <div><strong id="hostPeerStatus">Waiting for a phone</strong><span id="hostInputStatus">No control data received yet</span></div>
+          <div class="toolbar-actions"><button id="replaceShare" class="ghost-button">Change screen</button><button id="stopHost" class="danger-button">Stop session</button></div>
+        </div>
+      </section>
+
+      <section id="remoteScreen" class="screen hidden remote-screen">
+        <div id="joinCard" class="join-card panel">
+          <p class="eyebrow">PHONE REMOTE</p>
+          <h1>Connect to your PC</h1>
+          <p>Enter the six-character code currently shown on the computer.</p>
+          <form id="joinForm">
+            <input id="codeInput" aria-label="Pairing code" autocomplete="one-time-code" autocapitalize="characters" maxlength="6" placeholder="ABC123" />
+            <button class="primary-button" type="submit">Connect <span>→</span></button>
+          </form>
+          <p id="joinError" class="error-text" role="alert"></p>
+        </div>
+
+        <div id="remoteConsole" class="remote-console hidden">
+          <div class="remote-head"><span class="live-dot"></span><strong id="remoteStatus">Connecting to PC…</strong><button id="fullscreenButton" class="icon-button" aria-label="Toggle fullscreen">⛶</button></div>
+          <div id="trackpad" class="remote-video-frame"><video id="remoteVideo" autoplay playsinline muted></video><div id="remoteEmpty" class="empty-video">Waiting for PC video…</div><div class="trackpad-hint">Drag to move cursor · tap to click</div></div>
+          <div class="remote-mode-tabs" role="tablist"><button class="mode-tab active" data-mode="touch" role="tab">Touchpad</button><button class="mode-tab" data-mode="controller" role="tab">Controller</button></div>
+
+          <section id="touchControls" class="controls-panel touch-controls">
+            <div class="mouse-buttons"><button data-mouse="left">LEFT CLICK</button><button data-mouse="right">RIGHT CLICK</button></div>
+            <div class="scroll-control"><button data-wheel="120" aria-label="Scroll up">⌃</button><span>SCROLL</span><button data-wheel="-120" aria-label="Scroll down">⌄</button></div>
+            <label class="keyboard-field"><span>⌨</span><input id="keyboardInput" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Tap here to type on PC" /></label>
+          </section>
+
+          <section id="controllerControls" class="controls-panel controller-controls hidden">
+            <div class="controller-top"><span id="controllerState">Virtual controller ready</span><label class="mapping-toggle"><input id="arrowMapping" type="checkbox" /><span>Arrows</span></label></div>
+            <div class="controller-grid">
+              <div class="shoulders"><button class="trigger" data-gp-axis="lt">LT</button><button class="shoulder" data-gp-button="lb">LB</button></div>
+              <div id="leftStick" class="stick-zone" aria-label="Left analog stick"><span class="stick-base"></span><span class="stick-knob"></span><small>MOVE</small></div>
+              <div class="dpad"><button data-gp-button="up">▲</button><button data-gp-button="left">◀</button><button data-gp-button="down">▼</button><button data-gp-button="right">▶</button></div>
+              <div class="face-buttons"><button class="button-y" data-gp-button="y">Y</button><button class="button-x" data-gp-button="x">X</button><button class="button-b" data-gp-button="b">B</button><button class="button-a" data-gp-button="a">A</button></div>
+              <div class="shoulders right-shoulders"><button class="shoulder" data-gp-button="rb">RB</button><button class="trigger" data-gp-axis="rt">RT</button></div>
+            </div>
+            <div class="middle-buttons"><button data-gp-button="view">VIEW</button><button data-gp-button="menu">MENU</button></div>
+            <p class="controller-help" id="controllerHelp">Pair an Xbox/PlayStation controller to this phone, then press a button. Its physical buttons and sticks are transmitted automatically.</p>
+          </section>
+          <button id="disconnectButton" class="disconnect-link">Disconnect</button>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status"></div>
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,8 @@
+{
+  "name": "LAN Screen Controller",
+  "short_name": "LANCAST",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d19",
+  "theme_color": "#090d19"
+}
