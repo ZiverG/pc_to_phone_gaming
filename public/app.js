@@ -2,35 +2,72 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
   const $$ = (selector) => [...document.querySelectorAll(selector)];
-  const socket = io();
-  const state = { role: null, code: null, pc: null, channel: null, stream: null, remoteReady: false, bridge: false, inputTarget: null, gamepadLoop: 0, virtualPad: emptyPad(), lastPhysical: '', pendingCandidates: [] };
+  const AGENT_URL = 'http://127.0.0.1:3210';
+  const WINDOWS_RETRY_MS = 3000;
+  const AXES = ['lx', 'ly', 'rx', 'ry', 'lt', 'rt'];
+  const PHONE_INPUT_TYPES = new Set(['key', 'text', 'pointer', 'mouse', 'wheel', 'gamepad']);
   const rtcConfig = { iceServers: [] }; // LAN-only by design. Add STUN/TURN for an internet deployment.
 
-  function emptyPad() { return { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, buttons: { a:false,b:false,x:false,y:false,lb:false,rb:false,menu:false,view:false,up:false,down:false,left:false,right:false } }; }
+  const socket = io();
+  const state = {
+    role: null,
+    code: null,
+    token: null,
+    pc: null,
+    channel: null,
+    stream: null,
+    pendingCandidates: [],
+    restartTimer: 0,
+    // Host
+    remotePresent: false,
+    monitors: [],
+    monitorIndex: 0,
+    monitorChosenByUser: false,
+    counters: { received: 0, forwarded: 0, ignoredWhileOff: 0 },
+    windows: {
+      on: false,          // phone input is being passed to Windows
+      via: null,          // 'agent' | 'built-in'
+      reason: '',         // why it is off, and what to do
+      problem: '',        // latest problem reported by the bridge
+      dryRun: false,
+      connecting: false,
+      serverRefused: false,
+      lastRefusal: null,  // the server's last answer to host:bridge:start
+      agent: null,
+      retryTimer: 0,
+      problemTimer: 0,
+    },
+    // Remote
+    virtualPad: emptyPad(),
+    physicalPad: emptyPad(),
+    lastPadSent: '',
+    gamepadLoop: 0,
+  };
+
+  function emptyPad() {
+    return {
+      lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0,
+      buttons: { a: false, b: false, x: false, y: false, lb: false, rb: false, menu: false, view: false, up: false, down: false, left: false, right: false },
+    };
+  }
   function setPill(text, mode = 'idle') { const el = $('#connectionPill'); el.dataset.state = mode; el.querySelector('span').textContent = text; }
-  function toast(message) { const el = $('#toast'); el.textContent = message; el.classList.add('show'); clearTimeout(toast.timer); toast.timer = setTimeout(() => el.classList.remove('show'), 2800); }
+  function toast(message) { const el = $('#toast'); el.textContent = message; el.classList.add('show'); clearTimeout(toast.timer); toast.timer = setTimeout(() => el.classList.remove('show'), 3200); }
   function switchScreen(id) { $$('.screen, #landing').forEach((el) => el.classList.add('hidden')); $(id).classList.remove('hidden'); }
   function signal(payload) { socket.emit('signal', payload); }
-  function connectionState() { return state.pc?.connectionState || 'new'; }
+  function peerHealthy() { return state.pc?.connectionState === 'connected' && state.channel?.readyState === 'open'; }
+  function clearSession() { state.code = null; state.token = null; }
+  function pageIsLocalhost() { return ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname); }
+
+  // --- WebRTC -----------------------------------------------------------------
 
   function makePeer() {
     closePeer();
     const pc = new RTCPeerConnection(rtcConfig);
     state.pc = pc;
-    pc.onicecandidate = ({ candidate }) => { if (candidate) signal({ type: 'candidate', candidate }); };
-    pc.onconnectionstatechange = () => {
-      const current = connectionState();
-      if (current === 'connected') {
-        setPill('Direct link', 'live');
-        if (state.role === 'host') $('#hostPeerStatus').textContent = 'Phone connected — direct WebRTC link live';
-        if (state.role === 'remote') $('#remoteStatus').textContent = 'Connected to PC';
-      }
-      if (['failed', 'disconnected'].includes(current)) {
-        setPill('Connection lost', 'idle');
-        if (state.role === 'remote') $('#remoteStatus').textContent = 'Connection lost — reconnect from the phone';
-      }
-    };
+    pc.onicecandidate = ({ candidate }) => { if (candidate && state.pc === pc) signal({ type: 'candidate', candidate }); };
+    pc.onconnectionstatechange = () => { if (state.pc === pc) handleConnectionState(pc.connectionState); };
     pc.ontrack = ({ streams }) => {
+      if (state.role !== 'remote') return;
       $('#remoteVideo').srcObject = streams[0];
       $('#remoteEmpty').classList.add('hidden');
       $('#remoteVideo').play().catch(() => {});
@@ -40,37 +77,97 @@
   }
 
   function closePeer() {
+    clearTimeout(state.restartTimer);
+    const hadChannel = Boolean(state.channel);
     if (state.channel) { try { state.channel.close(); } catch {} }
     if (state.pc) { try { state.pc.close(); } catch {} }
     state.channel = null; state.pc = null; state.pendingCandidates = [];
+    if (hadChannel && state.role === 'host') releaseAll();
+    if (state.role === 'remote') { renderControlsChip(); renderPcStatus(null); }
+  }
+
+  function handleConnectionState(current) {
+    if (current === 'connected') {
+      setPill('Direct link', 'live');
+      if (state.role === 'host') $('#hostPeerStatus').textContent = 'Phone connected — direct WebRTC link live';
+      if (state.role === 'remote') $('#remoteStatus').textContent = 'Connected to PC';
+      return;
+    }
+    if (current === 'disconnected') {
+      setPill('Reconnecting…', 'working');
+      if (state.role === 'host') { releaseAll(); $('#hostPeerStatus').textContent = 'Phone link interrupted — reconnecting…'; }
+      if (state.role === 'remote') $('#remoteStatus').textContent = 'Link interrupted — reconnecting…';
+      return;
+    }
+    if (current === 'failed') {
+      setPill('Connection lost', 'idle');
+      if (state.role === 'host') {
+        releaseAll();
+        $('#hostPeerStatus').textContent = 'Phone link lost — retrying…';
+        scheduleHostRestart();
+      }
+      if (state.role === 'remote') $('#remoteStatus').textContent = 'Connection lost — waiting for the PC to reconnect…';
+    }
+  }
+
+  /** Host only: rebuild the peer connection if the phone is still paired. */
+  function scheduleHostRestart() {
+    clearTimeout(state.restartTimer);
+    state.restartTimer = setTimeout(() => {
+      if (state.role === 'host' && state.remotePresent && !peerHealthy()) startHostOffer().catch(reportError);
+    }, 1000);
   }
 
   async function addOrQueueCandidate(candidate) {
     if (!candidate) return;
     if (!state.pc || !state.pc.remoteDescription) { state.pendingCandidates.push(candidate); return; }
-    await state.pc.addIceCandidate(candidate);
+    try { await state.pc.addIceCandidate(candidate); } catch (error) { console.warn('Ignored ICE candidate', error); }
   }
 
   async function drainCandidates() {
     const candidates = state.pendingCandidates.splice(0);
-    for (const candidate of candidates) await state.pc.addIceCandidate(candidate);
+    for (const candidate of candidates) {
+      try { await state.pc.addIceCandidate(candidate); } catch (error) { console.warn('Ignored ICE candidate', error); }
+    }
   }
 
   function attachChannel(channel) {
     state.channel = channel;
     channel.onopen = () => {
-      state.remoteReady = true;
-      if (state.role === 'remote') $('#remoteStatus').textContent = 'Connected to PC — controls ready';
-      if (state.role === 'host') $('#hostPeerStatus').textContent = 'Phone connected — controls ready';
+      if (state.role === 'remote') {
+        renderControlsChip();
+        // Re-send the current controller state so anything still held is applied.
+        state.lastPadSent = '';
+        sendPad({ notify: false });
+      }
+      if (state.role === 'host') {
+        $('#hostPeerStatus').textContent = 'Phone connected — controls ready';
+        sendPcStatus();
+      }
     };
-    channel.onclose = () => { state.remoteReady = false; };
+    channel.onclose = () => {
+      if (state.channel !== channel) return;
+      if (state.role === 'host') releaseAll();
+      if (state.role === 'remote') { renderControlsChip(); renderPcStatus(null); }
+    };
     if (state.role === 'host') {
       channel.onmessage = (event) => {
         let input;
         try { input = JSON.parse(event.data); } catch { return; }
-        if (input.t === 'noop') return;
+        // The phone may only send input; target/reset/monitors stay host-controlled.
+        if (!input || !PHONE_INPUT_TYPES.has(input.t)) return;
+        state.counters.received += 1;
+        if (forwardHostInput(input)) state.counters.forwarded += 1;
+        else if (!state.windows.on) state.counters.ignoredWhileOff += 1;
         $('#hostInputStatus').textContent = describeInput(input);
-        forwardHostInput(input);
+        renderCounters();
+      };
+    }
+    if (state.role === 'remote') {
+      channel.onmessage = (event) => {
+        let message;
+        try { message = JSON.parse(event.data); } catch { return; }
+        if (message?.t === 'pc-status') renderPcStatus(message);
       };
     }
   }
@@ -78,45 +175,13 @@
   function describeInput(input) {
     if (input.t === 'gamepad') return `Controller input: ${Object.keys(input.buttons || {}).filter((key) => input.buttons[key]).join(', ') || 'sticks moving'}`;
     if (input.t === 'key') return `Keyboard: ${input.code} ${input.action}`;
+    if (input.t === 'text') return `Typed ${String(input.text).length} character(s)`;
     if (input.t === 'mouse') return `Mouse ${input.button} ${input.action}`;
+    if (input.t === 'wheel') return `Scroll ${input.delta > 0 ? 'up' : 'down'}`;
     return 'Pointer input received';
   }
 
-  async function createHostSession(replace = false) {
-    if (!navigator.mediaDevices?.getDisplayMedia) throw new Error('This browser does not support screen capture. Use Chrome or Edge on the PC.');
-    setPill('Selecting screen', 'working');
-    const nextStream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 60, max: 60 }, cursor: 'always' }, audio: false, preferCurrentTab: false });
-    if (state.stream) state.stream.getTracks().forEach((track) => track.stop());
-    state.stream = nextStream;
-    $('#hostPreview').srcObject = nextStream;
-    $('#hostEmpty').classList.add('hidden');
-    $('#hostCaptureStatus').textContent = 'Ready to share';
-    nextStream.getVideoTracks()[0].addEventListener('ended', () => {
-      if (state.stream === nextStream) stopHostSession();
-    }, { once: true });
-    if (!replace) {
-      socket.emit('host:create', (result) => {
-        if (!result?.ok) return toast('Could not create pairing session.');
-        state.code = result.code;
-        $('#pairingCode').textContent = result.code;
-        $('#hostPeerStatus').textContent = 'Waiting for a phone to enter the code';
-        setPill('Waiting for phone', 'working');
-      });
-    } else {
-      toast('Screen source changed. Reconnecting the phone…');
-      if (state.remoteReady || state.pc) startHostOffer();
-    }
-  }
-
-  async function startHostOffer() {
-    if (!state.stream) return;
-    const pc = makePeer();
-    state.stream.getTracks().forEach((track) => pc.addTrack(track, state.stream));
-    attachChannel(pc.createDataChannel('controls', { ordered: false, maxRetransmits: 0 }));
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    signal({ type: 'offer', sdp: pc.localDescription });
-  }
+  function reportError(error) { console.error(error); toast(error.message || String(error)); }
 
   async function acceptSignal(payload) {
     if (!payload) return;
@@ -129,85 +194,369 @@
         await drainCandidates();
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        signal({ type: 'answer', sdp: pc.localDescription });
-      } else if (payload.type === 'answer' && state.role === 'host' && state.pc) {
+        if (state.pc === pc) signal({ type: 'answer', sdp: pc.localDescription });
+      } else if (payload.type === 'answer' && state.role === 'host' && state.pc?.signalingState === 'have-local-offer') {
         await state.pc.setRemoteDescription(payload.sdp);
         await drainCandidates();
       }
     } catch (error) { console.error(error); toast(`Connection issue: ${error.message}`); }
   }
 
-  function sendInput(payload) {
-    if (state.channel?.readyState === 'open') state.channel.send(JSON.stringify(payload));
+  let lastNotConnectedToast = 0;
+
+  /** Phone → PC. Returns false (and tells the user, at most every 3 s) when the controls link is down. */
+  function sendInput(payload, { notify = true } = {}) {
+    if (state.channel?.readyState === 'open') {
+      state.channel.send(JSON.stringify(payload));
+      return true;
+    }
+    if (notify && state.role === 'remote' && !document.hidden && performance.now() - lastNotConnectedToast > 3000) {
+      lastNotConnectedToast = performance.now();
+      toast('Controls aren’t connected to the PC yet — waiting for the direct link.');
+    }
+    return false;
   }
 
-  async function localAgentAvailable() {
+  // --- Host: capture and pairing --------------------------------------------
+
+  async function createHostSession(replace = false) {
+    if (!navigator.mediaDevices?.getDisplayMedia) throw new Error('This browser does not support screen capture. Use Chrome, Edge or Opera on the PC.');
+    setPill('Selecting screen', 'working');
+    const nextStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 60, max: 60 }, cursor: 'always', displaySurface: 'monitor' },
+      audio: false,
+      preferCurrentTab: false,
+      selfBrowserSurface: 'exclude',
+    });
+    const previous = state.stream;
+    state.stream = nextStream;
+    $('#hostPreview').srcObject = nextStream;
+    $('#hostEmpty').classList.add('hidden');
+    $('#hostCaptureStatus').textContent = 'Ready to share';
+    const track = nextStream.getVideoTracks()[0];
+    track.addEventListener('ended', () => { if (state.stream === nextStream) stopHostSession(); }, { once: true });
+    state.monitorChosenByUser = false;
+    updateSurfaceWarning();
+    autoSelectMonitor();
+
+    if (!replace) {
+      createRoom();
+    } else {
+      // Swap the track in place when possible; this avoids renegotiating.
+      const sender = state.pc?.getSenders().find((s) => s.track?.kind === 'video');
+      if (sender) {
+        await sender.replaceTrack(track);
+        toast('Screen source changed.');
+      } else if (state.remotePresent) {
+        toast('Screen source changed. Reconnecting the phone…');
+        startHostOffer().catch(reportError);
+      }
+    }
+    if (previous) previous.getTracks().forEach((t) => t.stop());
+  }
+
+  function createRoom() {
+    socket.emit('host:create', (result) => {
+      if (!result?.ok) return toast('Could not create pairing session.');
+      state.code = result.code;
+      state.token = result.token;
+      state.remotePresent = false;
+      state.counters = { received: 0, forwarded: 0, ignoredWhileOff: 0 };
+      renderCounters();
+      $('#pairingCode').textContent = result.code;
+      $('#hostPeerStatus').textContent = 'Waiting for a phone to enter the code';
+      setPill('Waiting for phone', 'working');
+      ensureWindowsInput();
+    });
+  }
+
+  async function startHostOffer() {
+    if (!state.stream || state.role !== 'host') return;
+    const pc = makePeer();
+    state.stream.getTracks().forEach((track) => pc.addTrack(track, state.stream));
+    // Reliable + ordered: a lost or reordered key-up/mouse-up would leave input stuck.
+    attachChannel(pc.createDataChannel('controls'));
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    if (state.pc === pc) signal({ type: 'offer', sdp: pc.localDescription });
+  }
+
+  function stopHostSession() {
+    closePeer();
+    releaseAll();
+    if (state.stream) { state.stream.getTracks().forEach((track) => track.stop()); state.stream = null; }
+    socket.emit('leave');
+    clearSession();
+    state.remotePresent = false;
+    state.role = null;
+    clearTimeout(state.windows.retryTimer);
+    $('#hostPreview').srcObject = null; $('#hostEmpty').classList.remove('hidden');
+    $('#pairingCode').textContent = '••••••'; $('#hostCaptureStatus').textContent = 'Session ended';
+    $('#surfaceWarning').classList.add('hidden');
+    renderWindowsInput();
+    setPill('Ready'); switchScreen('#landing');
+  }
+
+  // --- Host: Windows input ------------------------------------------------------
+  //
+  // Phone input reaches Windows through either the Windows input agent
+  // (`npm run agent`, required with Docker) or the server's built-in bridge
+  // (native runs on Windows). The host page connects automatically when the
+  // session starts and keeps retrying while neither is available.
+
+  function renderWindowsInput() {
+    const w = state.windows;
+    const pending = !w.on && !w.reason;
+    $('#windowsInput').dataset.state = w.on ? 'on' : pending ? 'pending' : 'off';
+    $('#windowsInputLabel').textContent = w.on
+      ? `Windows input: ON · ${w.via === 'agent' ? 'input agent' : 'built-in bridge'}${w.dryRun ? ' (dry run)' : ''}`
+      : pending ? 'Windows input: connecting…' : 'Windows input: OFF';
+    $('#windowsInputDetail').textContent = w.on
+      ? (w.dryRun ? 'Dry run: phone input is logged by the bridge, not injected.' : 'Phone input is passed to Windows.')
+      : (w.reason || 'Looking for the Windows input agent…');
+    $('#windowsInputProblem').textContent = w.problem;
+    $('#windowsInputProblem').classList.toggle('hidden', !w.problem);
+    $('#retryWindowsInput').classList.toggle('hidden', w.on || state.role !== 'host');
+    $('#testWindowsInput').classList.toggle('hidden', !w.on);
+    if (!w.on) $('#monitorField').classList.add('hidden');
+    renderCounters();
+  }
+
+  function renderCounters() {
+    const { received, forwarded, ignoredWhileOff } = state.counters;
+    $('#hostInputCounts').textContent = `Phone events: ${received} received · ${forwarded} sent to Windows`;
+    const warn = state.role === 'host' && !state.windows.on && ignoredWhileOff > 0;
+    $('#inputWarning').textContent = warn
+      ? 'Phone input is arriving, but Windows input is OFF, so the PC ignores it. See “Windows input” for what to do.'
+      : '';
+    $('#inputWarning').classList.toggle('hidden', !warn);
+  }
+
+  /** Tells the phone whether its input is reaching Windows (and why not). */
+  function sendPcStatus() {
+    if (state.role !== 'host' || state.channel?.readyState !== 'open') return;
+    const w = state.windows;
+    state.channel.send(JSON.stringify({
+      t: 'pc-status',
+      input: w.on ? 'on' : 'off',
+      via: w.via,
+      dryRun: w.dryRun,
+      reason: w.on ? w.problem : (w.reason || 'The PC is still connecting to Windows input.'),
+    }));
+  }
+
+  function setWindowsInput(on, { via = null, reason = '', dryRun = false } = {}) {
+    const w = state.windows;
+    w.on = on;
+    w.via = on ? via : null;
+    w.reason = on ? '' : reason;
+    w.dryRun = on && dryRun;
+    if (on) {
+      state.counters.ignoredWhileOff = 0;
+    } else {
+      if (w.agent) { const agent = w.agent; w.agent = null; agent.close(); }
+      scheduleWindowsRetry();
+    }
+    renderWindowsInput();
+    sendPcStatus();
+  }
+
+  function scheduleWindowsRetry() {
+    const w = state.windows;
+    clearTimeout(w.retryTimer);
+    if (state.role === 'host' && !w.on) w.retryTimer = setTimeout(ensureWindowsInput, WINDOWS_RETRY_MS);
+  }
+
+  function offReason(refusal) {
+    const port = location.port ? `:${location.port}` : '';
+    const notLocal = pageIsLocalhost() ? '' : ` If the agent is already running, open this page on the PC as http://localhost${port}.`;
+    if (refusal?.reason === 'bridge-failed') {
+      return `The built-in input bridge failed to start (${refusal.error}). Start the Windows input agent with "npm run agent" instead; this page connects to it automatically.`;
+    }
+    // e.g. "This server runs in Docker (or not on Windows), so it cannot control Windows; ..."
+    const serverNote = refusal?.reason === 'unsupported' && refusal.error ? ` ${refusal.error}` : '';
+    return `No Windows input agent is running on this PC.${serverNote} Start it with "npm run agent" in the project folder (the Docker launcher starts it automatically); this page connects to it by itself.${notLocal}`;
+  }
+
+  async function ensureWindowsInput() {
+    const w = state.windows;
+    clearTimeout(w.retryTimer);
+    if (state.role !== 'host' || w.on || w.connecting) return;
+    w.connecting = true;
+    if (!w.reason) renderWindowsInput();
+    let refusal = null;
     try {
-      const response = await fetch('http://127.0.0.1:3210/health');
-      const result = await response.json();
-      return Boolean(response.ok && result.ok);
-    } catch {
-      return false;
-    }
-  }
-
-  function setControlsEnabled(target, message) {
-    state.inputTarget = target;
-    state.bridge = true;
-    $('#bridgeNote').textContent = message;
-    $('#startBridge').textContent = 'Windows controls enabled';
-    $('#startBridge').disabled = true;
-    toast('Windows keyboard and mouse control enabled');
-  }
-
-  function forwardHostInput(input) {
-    if (!state.bridge) return;
-    if (state.inputTarget === 'agent') {
-      fetch('http://127.0.0.1:3210/input', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      }).then((response) => {
-        if (!response.ok) throw new Error('Windows input agent rejected the command.');
-      }).catch(() => {
-        state.bridge = false;
-        state.inputTarget = null;
-        $('#bridgeNote').textContent = 'Windows input agent disconnected. Restart `npm run agent`, then enable controls again.';
-        $('#startBridge').textContent = 'Enable Windows controls';
-        $('#startBridge').disabled = false;
-      });
-      return;
-    }
-    if (state.inputTarget === 'server') socket.emit('host:input', input);
-  }
-
-  async function enableWindowsControls() {
-    const button = $('#startBridge');
-    button.disabled = true;
-    button.textContent = 'Checking Windows controls…';
-
-    if (await localAgentAvailable()) {
-      setControlsEnabled('agent', 'Windows input agent connected on this PC.');
-      return;
-    }
-
-    socket.emit('host:bridge:start', (result) => {
-      if (result?.ok) {
-        setControlsEnabled('server', result.alreadyRunning ? 'The built-in Windows input bridge is already running.' : 'The built-in Windows input bridge is running.');
+      const agent = await connectAgent();
+      if (agent) {
+        if (state.role === 'host' && !w.on) useAgent(agent);
+        else agent.close();
         return;
       }
-      state.bridge = false;
-      state.inputTarget = null;
-      $('#bridgeNote').textContent = 'Start `npm run agent` in a second Windows Terminal, then click this button again.';
-      button.textContent = 'Enable Windows controls';
-      button.disabled = false;
-      toast(result?.error || 'Windows controls are unavailable.');
+      if (!w.serverRefused && socket.connected) {
+        let result;
+        try {
+          result = await socket.timeout(30000).emitWithAck('host:bridge:start');
+        } catch {
+          result = { ok: false, reason: 'timeout', error: 'the server did not answer' };
+        }
+        if (result?.ok) {
+          if (state.role === 'host' && !w.on) useServerBridge(result);
+          return;
+        }
+        refusal = result;
+        w.lastRefusal = result;
+        // These answers will not change while this page stays open; keep trying the agent only.
+        if (['unsupported', 'remote-page', 'bridge-failed'].includes(result?.reason)) w.serverRefused = true;
+      }
+    } finally {
+      w.connecting = false;
+    }
+    if (state.role !== 'host' || w.on) return;
+    const reason = !refusal && !w.serverRefused && !socket.connected
+      ? 'Lost the connection to the server; reconnecting…'
+      : offReason(refusal || w.lastRefusal);
+    setWindowsInput(false, { reason });
+  }
+
+  function connectAgent() {
+    return new Promise((resolve) => {
+      let agent;
+      try {
+        agent = io(AGENT_URL, { transports: ['websocket'], reconnection: false, timeout: 1500, forceNew: true });
+      } catch {
+        resolve(null);
+        return;
+      }
+      const finish = (result) => {
+        clearTimeout(timer);
+        agent.off('connect', onConnect);
+        agent.off('connect_error', onError);
+        if (!result) agent.close();
+        resolve(result);
+      };
+      const onConnect = () => finish(agent);
+      const onError = () => finish(null);
+      const timer = setTimeout(onError, 1500);
+      agent.on('connect', onConnect);
+      agent.on('connect_error', onError);
     });
+  }
+
+  function useAgent(agent) {
+    const w = state.windows;
+    w.agent = agent;
+    agent.on('disconnect', () => {
+      if (w.agent !== agent) return;
+      w.agent = null;
+      setWindowsInput(false, { reason: 'The Windows input agent stopped (its window was closed or it crashed). Start it again with "npm run agent"; this page reconnects by itself.' });
+    });
+    agent.on('bridge-problem', showBridgeProblem);
+    setWindowsInput(true, { via: 'agent' });
+    agent.emit('monitors', (result) => {
+      if (w.agent !== agent) return;
+      if (result?.dryRun) { w.dryRun = true; renderWindowsInput(); sendPcStatus(); }
+      setMonitors(result?.list);
+    });
+  }
+
+  function useServerBridge(result) {
+    setWindowsInput(true, { via: 'built-in', dryRun: Boolean(result.dryRun) });
+    setMonitors(result.monitors);
+  }
+
+  function showBridgeProblem(problem) {
+    if (!problem?.message) return;
+    const w = state.windows;
+    if (w.problem !== problem.message) toast(problem.message);
+    w.problem = problem.message;
+    clearTimeout(w.problemTimer);
+    w.problemTimer = setTimeout(() => { w.problem = ''; renderWindowsInput(); sendPcStatus(); }, 30000);
+    renderWindowsInput();
+    sendPcStatus();
+  }
+
+  /** Releases every key and button the bridge is holding. */
+  function releaseAll() { forwardHostInput({ t: 'reset' }); }
+
+  /** Returns true when the event was handed to the agent or built-in bridge. */
+  function forwardHostInput(input) {
+    const w = state.windows;
+    if (!w.on) return false;
+    // Never queue input while disconnected: stale events replayed later are worse than lost ones.
+    if (w.via === 'agent') {
+      if (!w.agent?.connected) return false;
+      w.agent.emit('input', input);
+      return true;
+    }
+    if (w.via === 'built-in') {
+      if (!socket.connected) return false;
+      socket.emit('host:input', input);
+      return true;
+    }
+    return false;
+  }
+
+  async function testWindowsInput() {
+    const w = state.windows;
+    const button = $('#testWindowsInput');
+    button.disabled = true;
+    button.textContent = 'Testing…';
+    let result;
+    try {
+      if (w.via === 'agent' && w.agent?.connected) result = await w.agent.timeout(8000).emitWithAck('nudge');
+      else if (w.via === 'built-in') result = await socket.timeout(8000).emitWithAck('host:nudge');
+      else result = { ok: false, message: 'Windows input is not connected.' };
+    } catch {
+      result = { ok: false, message: 'The Windows input bridge did not answer.' };
+    }
+    button.disabled = false;
+    button.textContent = 'Test Windows input';
+    if (result?.ok) toast(result.message);
+    else showBridgeProblem({ level: 'error', message: `Windows input test failed: ${result?.message || 'unknown error'}` });
+  }
+
+  // --- Host: monitor mapping --------------------------------------------------
+
+  function setMonitors(list) {
+    state.monitors = Array.isArray(list) ? list : [];
+    const select = $('#monitorSelect');
+    select.replaceChildren(...state.monitors.map((monitor, index) => {
+      const label = `${monitor.primary ? 'Primary display' : `Display ${index + 1}`} — ${monitor.width}×${monitor.height}`;
+      return new Option(label, String(index));
+    }));
+    $('#monitorField').classList.toggle('hidden', state.monitors.length < 2);
+    autoSelectMonitor();
+  }
+
+  /** Picks the monitor whose resolution matches the shared screen, unless the user chose one. */
+  function autoSelectMonitor() {
+    if (!state.monitors.length) return;
+    let index = state.monitorIndex < state.monitors.length ? state.monitorIndex : 0;
+    if (!state.monitorChosenByUser) {
+      const settings = state.stream?.getVideoTracks()[0]?.getSettings?.() || {};
+      const matches = state.monitors
+        .map((monitor, i) => ({ monitor, i }))
+        .filter(({ monitor }) => monitor.width === settings.width && monitor.height === settings.height);
+      index = matches.length === 1 ? matches[0].i : 0;
+    }
+    selectMonitor(index);
+  }
+
+  function selectMonitor(index) {
+    state.monitorIndex = index;
+    $('#monitorSelect').value = String(index);
+    forwardHostInput({ t: 'target', monitor: index });
+  }
+
+  function updateSurfaceWarning() {
+    const surface = state.stream?.getVideoTracks()[0]?.getSettings?.().displaySurface;
+    const warn = Boolean(surface && surface !== 'monitor');
+    $('#surfaceWarning').classList.toggle('hidden', !warn);
   }
 
   async function getLanAddress() {
     const { protocol, hostname, port } = location;
-    if (hostname !== 'localhost' && hostname !== '127.0.0.1') { $('#lanAddress').textContent = `${protocol}//${hostname}${port ? `:${port}` : ''}`; return; }
+    if (!pageIsLocalhost()) { $('#lanAddress').textContent = `${protocol}//${hostname}${port ? `:${port}` : ''}`; return; }
     try {
       const result = await fetch('/api/network').then((response) => response.json());
       $('#lanAddress').textContent = result.urls?.[0] || 'No LAN address found — use terminal address';
@@ -220,7 +569,23 @@
     try { await createHostSession(); } catch (error) { toast(error.message); switchScreen('#landing'); state.role = null; setPill('Ready'); }
   }
 
-  function chooseRemote() { state.role = 'remote'; switchScreen('#remoteScreen'); $('#joinCard').classList.remove('hidden'); $('#remoteConsole').classList.add('hidden'); $('#codeInput').focus(); }
+  // --- Remote: pairing ----------------------------------------------------------
+
+  function chooseRemote() {
+    state.role = 'remote';
+    switchScreen('#remoteScreen');
+    showJoinCard('');
+    renderControlsChip();
+    renderPcStatus(null);
+    startGamepadLoop();
+    $('#codeInput').focus();
+  }
+
+  function showJoinCard(error) {
+    $('#joinCard').classList.remove('hidden');
+    $('#remoteConsole').classList.add('hidden');
+    $('#joinError').textContent = error;
+  }
 
   async function joinRemote(event) {
     event.preventDefault();
@@ -229,81 +594,406 @@
     $('#joinError').textContent = ''; setPill('Pairing', 'working');
     socket.emit('remote:join', code, (result) => {
       if (!result?.ok) { $('#joinError').textContent = result?.error || 'Unable to join this PC.'; setPill('Ready'); return; }
-      state.code = code; $('#joinCard').classList.add('hidden'); $('#remoteConsole').classList.remove('hidden'); $('#remoteStatus').textContent = 'PC found — waiting for video…';
+      state.code = code; state.token = result.token;
+      $('#joinCard').classList.add('hidden'); $('#remoteConsole').classList.remove('hidden'); $('#remoteStatus').textContent = 'PC found — waiting for video…';
     });
   }
 
-  function stopHostSession() {
+  function renderControlsChip() {
+    const open = state.channel?.readyState === 'open';
+    const chip = $('#controlsChip');
+    chip.dataset.state = open ? 'on' : 'off';
+    chip.textContent = open ? 'Controls: connected' : 'Controls: not connected';
+  }
+
+  /** Shows on the phone whether the PC is passing its input to Windows. */
+  function renderPcStatus(status) {
+    const chip = $('#pcInputChip');
+    const reasonEl = $('#pcInputReason');
+    if (!status) {
+      chip.dataset.state = 'unknown';
+      chip.textContent = 'PC input: waiting for PC';
+      reasonEl.classList.add('hidden');
+      return;
+    }
+    const on = status.input === 'on';
+    chip.dataset.state = on ? 'on' : 'off';
+    chip.textContent = on ? `PC input: ON${status.dryRun ? ' (dry run)' : ''}` : 'PC input: OFF';
+    const reason = typeof status.reason === 'string' ? status.reason : '';
+    reasonEl.textContent = reason;
+    reasonEl.classList.toggle('hidden', !reason);
+  }
+
+  function releaseRemoteInput() {
+    state.virtualPad = emptyPad();
+    state.physicalPad = emptyPad();
+    resetStickKnob();
+    sendPad({ notify: false });
+    sendInput({ t: 'mouse', button: 'left', action: 'up' }, { notify: false });
+    sendInput({ t: 'mouse', button: 'right', action: 'up' }, { notify: false });
+  }
+
+  function disconnectRemote() {
+    releaseRemoteInput();
     closePeer();
-    if (state.stream) { state.stream.getTracks().forEach((track) => track.stop()); state.stream = null; }
-    socket.emit('leave'); $('#hostPreview').srcObject = null; $('#hostEmpty').classList.remove('hidden');
-    state.code = null; $('#pairingCode').textContent = '••••••'; $('#hostCaptureStatus').textContent = 'Session ended'; setPill('Ready'); switchScreen('#landing');
+    socket.emit('leave');
+    clearSession();
+    state.role = null;
+    $('#remoteVideo').srcObject = null; $('#remoteEmpty').classList.remove('hidden');
+    setPill('Ready'); switchScreen('#landing');
   }
 
-  function disconnectRemote() { sendInput({ t:'gamepad', ...emptyPad() }); closePeer(); socket.emit('leave'); $('#remoteVideo').srcObject = null; state.code = null; setPill('Ready'); switchScreen('#landing'); }
+  // --- Remote: touchpad ---------------------------------------------------------
 
-  // --- Phone touchpad ----------------------------------------------------
-  function setRemotePointer(event) {
-    const rect = $('#trackpad').getBoundingClientRect();
-    sendInput({ t: 'pointer', x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) });
+  let pendingPointer = null;
+  let pointerFrame = 0;
+
+  /**
+   * Maps a touch to 0–1 coordinates on the visible video. The video uses
+   * object-fit: contain, so letterbox bars are excluded.
+   */
+  function videoPoint(event) {
+    const video = $('#remoteVideo');
+    const box = video.getBoundingClientRect();
+    let { left, top, width, height } = box;
+    if (video.videoWidth && video.videoHeight) {
+      const scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight);
+      width = video.videoWidth * scale;
+      height = video.videoHeight * scale;
+      left += (box.width - width) / 2;
+      top += (box.height - height) / 2;
+    }
+    const x = (event.clientX - left) / width;
+    const y = (event.clientY - top) / height;
+    return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
   }
+
+  function queuePointer(point) {
+    pendingPointer = { x: Number(point.x.toFixed(4)), y: Number(point.y.toFixed(4)) };
+    if (!pointerFrame) pointerFrame = requestAnimationFrame(flushPointer);
+  }
+
+  function flushPointer() {
+    cancelAnimationFrame(pointerFrame);
+    pointerFrame = 0;
+    if (pendingPointer) { sendInput({ t: 'pointer', ...pendingPointer }); pendingPointer = null; }
+  }
+
+  function click(button) {
+    flushPointer(); // the channel is ordered, so the cursor moves before the click
+    sendInput({ t: 'mouse', button, action: 'down' });
+    sendInput({ t: 'mouse', button, action: 'up' }, { notify: false });
+  }
+
+  function tapKey(code) {
+    sendInput({ t: 'key', code, action: 'down' });
+    sendInput({ t: 'key', code, action: 'up' }, { notify: false });
+  }
+
   function initTouchpad() {
-    const trackpad = $('#trackpad'); let pointer = null;
-    trackpad.addEventListener('pointerdown', (event) => { if (event.pointerType === 'mouse' && event.button !== 0) return; pointer = { id:event.pointerId, x:event.clientX, y:event.clientY, moved:false, at:performance.now() }; trackpad.setPointerCapture(event.pointerId); setRemotePointer(event); });
-    trackpad.addEventListener('pointermove', (event) => { if (!pointer || pointer.id !== event.pointerId) return; if (Math.hypot(event.clientX-pointer.x,event.clientY-pointer.y)>8) pointer.moved=true; setRemotePointer(event); });
-    trackpad.addEventListener('pointerup', (event) => { if (!pointer || pointer.id !== event.pointerId) return; const tap = !pointer.moved && performance.now()-pointer.at<260; pointer = null; if (tap) { sendInput({ t:'mouse', button:'left', action:'down' }); sendInput({ t:'mouse', button:'left', action:'up' }); } });
+    const trackpad = $('#trackpad');
+    const touches = new Map();
+    let gesture = null;
+
+    trackpad.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      const now = performance.now();
+      if (!gesture) {
+        const point = videoPoint(event);
+        if (!point.inside) return; // touches on the letterbox bars do nothing
+        gesture = { primary: event.pointerId, start: now, secondAt: null, maxTouches: 0, moved: false };
+        queuePointer(point);
+      } else if (gesture.secondAt === null) {
+        gesture.secondAt = now;
+      }
+      touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      gesture.maxTouches = Math.max(gesture.maxTouches, touches.size);
+      trackpad.setPointerCapture(event.pointerId);
+    });
+
+    trackpad.addEventListener('pointermove', (event) => {
+      const touch = touches.get(event.pointerId);
+      if (!touch || !gesture) return;
+      if (Math.hypot(event.clientX - touch.x, event.clientY - touch.y) > 8) gesture.moved = true;
+      if (event.pointerId === gesture.primary && gesture.maxTouches === 1) queuePointer(videoPoint(event));
+    });
+
+    const endTouch = (event, cancelled) => {
+      if (!touches.delete(event.pointerId) || !gesture) return;
+      if (cancelled) gesture.moved = true;
+      if (touches.size > 0) return;
+      const g = gesture;
+      gesture = null;
+      const duration = performance.now() - g.start;
+      if (g.moved) return;
+      if (g.maxTouches >= 2 && g.secondAt !== null && g.secondAt - g.start < 250 && duration < 450) click('right');
+      else if (g.maxTouches === 1 && duration < 260) click('left');
+    };
+    trackpad.addEventListener('pointerup', (event) => endTouch(event, false));
+    trackpad.addEventListener('pointercancel', (event) => endTouch(event, true));
     trackpad.addEventListener('contextmenu', (event) => event.preventDefault());
-    $$('.mouse-buttons button').forEach((button) => bindHold(button, () => ({ t:'mouse', button:button.dataset.mouse, action:'down' }), () => ({ t:'mouse', button:button.dataset.mouse, action:'up' })));
-    $$('[data-wheel]').forEach((button) => button.addEventListener('click', () => sendInput({ t:'wheel', delta:Number(button.dataset.wheel) })));
+
+    $$('.mouse-buttons button').forEach((button) => bindHold(
+      button,
+      () => { flushPointer(); sendInput({ t: 'mouse', button: button.dataset.mouse, action: 'down' }); },
+      () => sendInput({ t: 'mouse', button: button.dataset.mouse, action: 'up' }, { notify: false }),
+    ));
+    $$('[data-wheel]').forEach((button) => button.addEventListener('click', () => sendInput({ t: 'wheel', delta: Number(button.dataset.wheel) })));
+
+    // Keyboard: printable text goes through `input` (handles capitals,
+    // punctuation, autocorrect and IME composition); editing keys are sent as
+    // key presses because mobile keyboards often report no usable key code.
     const keyboard = $('#keyboardInput');
-    keyboard.addEventListener('keydown', (event) => { if (event.key === 'Unidentified') return; event.preventDefault(); sendInput({ t:'key', code:event.code, action:'down' }); sendInput({ t:'key', code:event.code, action:'up' }); });
-    keyboard.addEventListener('input', (event) => { const char = event.data; if (!char || char.length !== 1) return; const code = char.match(/[a-z]/i) ? `Key${char.toUpperCase()}` : char === ' ' ? 'Space' : char.match(/[0-9]/) ? `Digit${char}` : null; if (code) { sendInput({ t:'key', code, action:'down' }); sendInput({ t:'key', code, action:'up' }); } keyboard.value = ''; });
+    const editingKeys = new Set(['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Delete', 'Home', 'End', 'PageUp', 'PageDown']);
+    const flushText = () => {
+      const text = keyboard.value;
+      keyboard.value = '';
+      if (text) sendInput({ t: 'text', text: text.slice(0, 256) });
+    };
+    keyboard.addEventListener('keydown', (event) => {
+      if (event.isComposing || !editingKeys.has(event.key)) return;
+      event.preventDefault();
+      flushText();
+      tapKey(event.key);
+    });
+    keyboard.addEventListener('beforeinput', (event) => {
+      // While the IME is composing, deletes edit text that was never sent to the PC.
+      if (event.isComposing || keyboard.value) return;
+      if (event.inputType === 'deleteContentBackward') { event.preventDefault(); tapKey('Backspace'); }
+      else if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') { event.preventDefault(); flushText(); tapKey('Enter'); }
+    });
+    keyboard.addEventListener('input', (event) => { if (!event.isComposing) flushText(); });
+    keyboard.addEventListener('compositionend', flushText);
   }
 
-  // --- Virtual and physical controller ----------------------------------
-  function sendPad() { sendInput({ t:'gamepad', ...state.virtualPad, arrows: $('#arrowMapping').checked }); }
-  function bindHold(element, start, end) { element.addEventListener('pointerdown', (event) => { event.preventDefault(); element.classList.add('pressed'); element.setPointerCapture?.(event.pointerId); sendInput(start()); }); const release = () => { element.classList.remove('pressed'); sendInput(end()); }; element.addEventListener('pointerup', release); element.addEventListener('pointercancel', release); element.addEventListener('lostpointercapture', release); }
+  // --- Remote: virtual and physical controller ------------------------------
+
+  /** Merges on-screen and Bluetooth controllers so neither overrides the other. */
+  function mergedPad() {
+    const v = state.virtualPad;
+    const p = state.physicalPad;
+    const pad = { t: 'gamepad', arrows: $('#arrowMapping').checked, buttons: {} };
+    for (const axis of AXES) pad[axis] = Math.abs(v[axis]) >= Math.abs(p[axis]) ? v[axis] : p[axis];
+    for (const name of Object.keys(v.buttons)) pad.buttons[name] = v.buttons[name] || p.buttons[name];
+    return pad;
+  }
+
+  function sendPad({ notify = true } = {}) {
+    const pad = mergedPad();
+    const encoded = JSON.stringify(pad);
+    if (encoded === state.lastPadSent) return;
+    state.lastPadSent = encoded;
+    sendInput(pad, { notify });
+  }
+
+  function bindHold(element, onDown, onUp) {
+    let held = false;
+    element.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      if (held) return;
+      held = true;
+      element.classList.add('pressed');
+      element.setPointerCapture?.(event.pointerId);
+      onDown();
+    });
+    const release = () => {
+      if (!held) return;
+      held = false;
+      element.classList.remove('pressed');
+      onUp();
+    };
+    element.addEventListener('pointerup', release);
+    element.addEventListener('pointercancel', release);
+    element.addEventListener('lostpointercapture', release);
+  }
+
+  function deadzone(value = 0) { return Math.abs(value) < 0.12 ? 0 : Number(value.toFixed(3)); }
+
+  function readGamepad(gamepad) {
+    const b = gamepad.buttons;
+    const pressed = (i) => Boolean(b[i]?.pressed);
+    return {
+      lx: deadzone(gamepad.axes[0]), ly: deadzone(gamepad.axes[1]), rx: deadzone(gamepad.axes[2]), ry: deadzone(gamepad.axes[3]),
+      lt: b[6]?.value || 0, rt: b[7]?.value || 0,
+      buttons: {
+        a: pressed(0), b: pressed(1), x: pressed(2), y: pressed(3), lb: pressed(4), rb: pressed(5),
+        view: pressed(8), menu: pressed(9), up: pressed(12), down: pressed(13), left: pressed(14), right: pressed(15),
+      },
+    };
+  }
+
+  function pollGamepad() {
+    state.gamepadLoop = 0;
+    if (state.role !== 'remote') return; // the PC host never polls controllers
+    let gamepad = null;
+    try {
+      gamepad = [...(navigator.getGamepads?.() || [])].find(Boolean);
+    } catch {
+      // Some browsers refuse the Gamepad API on plain-HTTP pages; touch controls still work.
+    }
+    if (gamepad) {
+      state.physicalPad = readGamepad(gamepad);
+      sendPad();
+    }
+    state.gamepadLoop = requestAnimationFrame(pollGamepad);
+  }
+
+  function startGamepadLoop() { if (!state.gamepadLoop) state.gamepadLoop = requestAnimationFrame(pollGamepad); }
+
+  let resetStickKnob = () => {};
+
   function initController() {
     if (!window.isSecureContext) {
       $('#controllerState').textContent = 'Touch controller ready';
       $('#controllerHelp').textContent = 'Touch controls work here. For a Bluetooth controller paired to your phone, reopen this page with HTTPS (see the PC setup guide).';
     }
-    $$('[data-gp-button]').forEach((button) => { const key = button.dataset.gpButton; bindHold(button, () => { state.virtualPad.buttons[key] = true; sendPad(); return { t:'noop' }; }, () => { state.virtualPad.buttons[key] = false; sendPad(); return { t:'noop' }; }); });
-    $$('[data-gp-axis]').forEach((button) => { const key = button.dataset.gpAxis; bindHold(button, () => { state.virtualPad[key] = 1; sendPad(); return { t:'noop' }; }, () => { state.virtualPad[key] = 0; sendPad(); return { t:'noop' }; }); });
-    const stick = $('#leftStick'); const knob = stick.querySelector('.stick-knob'); let stickPointer = null;
-    const moveStick = (event) => { const rect = stick.getBoundingClientRect(); const dx = (event.clientX-(rect.left+rect.width/2))/(rect.width*.32); const dy = (event.clientY-(rect.top+rect.height/2))/(rect.height*.32); const length=Math.hypot(dx,dy); const x=length>1?dx/length:dx; const y=length>1?dy/length:dy; state.virtualPad.lx=Number(x.toFixed(3));state.virtualPad.ly=Number(y.toFixed(3));knob.style.transform=`translate(calc(-50% + ${x*30}px), calc(-50% + ${y*30}px))`;sendPad(); };
-    stick.addEventListener('pointerdown',(event)=>{stickPointer=event.pointerId;stick.setPointerCapture(event.pointerId);moveStick(event)});stick.addEventListener('pointermove',(event)=>{if(stickPointer===event.pointerId)moveStick(event)});const resetStick=()=>{if(stickPointer===null)return;stickPointer=null;state.virtualPad.lx=0;state.virtualPad.ly=0;knob.style.transform='translate(-50%,-50%)';sendPad()};stick.addEventListener('pointerup',resetStick);stick.addEventListener('pointercancel',resetStick);stick.addEventListener('lostpointercapture',resetStick);
-    window.addEventListener('gamepadconnected', (event) => { $('#controllerState').textContent = `${event.gamepad.id.slice(0, 30)} connected`; toast('Bluetooth controller detected'); });
-    window.addEventListener('gamepaddisconnected', () => { $('#controllerState').textContent = 'Virtual controller ready'; state.lastPhysical=''; sendInput({ t:'gamepad', ...emptyPad(), arrows:$('#arrowMapping').checked }); });
-    const pollGamepad = () => { const gamepad = [...(navigator.getGamepads?.() || [])].find(Boolean); if (gamepad && state.channel?.readyState === 'open') { const buttons = gamepad.buttons; const physical = { t:'gamepad', lx:deadzone(gamepad.axes[0]), ly:deadzone(gamepad.axes[1]), rx:deadzone(gamepad.axes[2]), ry:deadzone(gamepad.axes[3]), lt:buttons[6]?.value || 0, rt:buttons[7]?.value || 0, arrows:$('#arrowMapping').checked, buttons:{ a:!!buttons[0]?.pressed,b:!!buttons[1]?.pressed,x:!!buttons[2]?.pressed,y:!!buttons[3]?.pressed,lb:!!buttons[4]?.pressed,rb:!!buttons[5]?.pressed,view:!!buttons[8]?.pressed,menu:!!buttons[9]?.pressed,up:!!buttons[12]?.pressed,down:!!buttons[13]?.pressed,left:!!buttons[14]?.pressed,right:!!buttons[15]?.pressed } }; const encoded=JSON.stringify(physical); if(encoded!==state.lastPhysical){sendInput(physical);state.lastPhysical=encoded;} } state.gamepadLoop=requestAnimationFrame(pollGamepad); };
-    state.gamepadLoop=requestAnimationFrame(pollGamepad);
-  }
-  function deadzone(value = 0) { return Math.abs(value) < .12 ? 0 : Number(value.toFixed(3)); }
+    $$('[data-gp-button]').forEach((button) => {
+      const key = button.dataset.gpButton;
+      bindHold(button, () => { state.virtualPad.buttons[key] = true; sendPad(); }, () => { state.virtualPad.buttons[key] = false; sendPad({ notify: false }); });
+    });
+    $$('[data-gp-axis]').forEach((button) => {
+      const key = button.dataset.gpAxis;
+      bindHold(button, () => { state.virtualPad[key] = 1; sendPad(); }, () => { state.virtualPad[key] = 0; sendPad({ notify: false }); });
+    });
 
-  // --- Signaling events and UI wiring -----------------------------------
+    const stick = $('#leftStick');
+    const knob = stick.querySelector('.stick-knob');
+    let stickPointer = null;
+    const moveStick = (event) => {
+      const rect = stick.getBoundingClientRect();
+      const dx = (event.clientX - (rect.left + rect.width / 2)) / (rect.width * 0.32);
+      const dy = (event.clientY - (rect.top + rect.height / 2)) / (rect.height * 0.32);
+      const length = Math.hypot(dx, dy);
+      const x = length > 1 ? dx / length : dx;
+      const y = length > 1 ? dy / length : dy;
+      state.virtualPad.lx = Number(x.toFixed(3));
+      state.virtualPad.ly = Number(y.toFixed(3));
+      knob.style.transform = `translate(calc(-50% + ${x * 30}px), calc(-50% + ${y * 30}px))`;
+      sendPad();
+    };
+    resetStickKnob = () => { stickPointer = null; knob.style.transform = 'translate(-50%,-50%)'; };
+    const releaseStick = () => {
+      if (stickPointer === null) return;
+      resetStickKnob();
+      state.virtualPad.lx = 0;
+      state.virtualPad.ly = 0;
+      sendPad({ notify: false });
+    };
+    stick.addEventListener('pointerdown', (event) => { stickPointer = event.pointerId; stick.setPointerCapture(event.pointerId); moveStick(event); });
+    stick.addEventListener('pointermove', (event) => { if (stickPointer === event.pointerId) moveStick(event); });
+    stick.addEventListener('pointerup', releaseStick);
+    stick.addEventListener('pointercancel', releaseStick);
+    stick.addEventListener('lostpointercapture', releaseStick);
+
+    window.addEventListener('gamepadconnected', (event) => { $('#controllerState').textContent = `${event.gamepad.id.slice(0, 30)} connected`; toast('Bluetooth controller detected'); });
+    window.addEventListener('gamepaddisconnected', () => {
+      $('#controllerState').textContent = 'Virtual controller ready';
+      state.physicalPad = emptyPad();
+      sendPad({ notify: false });
+    });
+  }
+
+  // --- Signaling events and UI wiring -----------------------------------------
+
   socket.on('signal', acceptSignal);
-  socket.on('remote-ready', () => { if (state.role === 'host') { $('#hostPeerStatus').textContent = 'Phone paired — creating direct connection…'; startHostOffer().catch((error) => toast(error.message)); } });
+
+  socket.on('remote-ready', () => {
+    if (state.role !== 'host') return;
+    state.remotePresent = true;
+    $('#hostPeerStatus').textContent = 'Phone paired — creating direct connection…';
+    startHostOffer().catch(reportError);
+  });
+
+  socket.on('peer-paused', () => {
+    if (state.role === 'host') $('#hostPeerStatus').textContent = 'Phone signaling interrupted — holding the session for 30 s…';
+    if (state.role === 'remote') $('#remoteStatus').textContent = 'PC signaling interrupted — holding the session…';
+  });
+
+  socket.on('peer-resumed', () => {
+    if (state.role === 'host') {
+      state.remotePresent = true;
+      if (peerHealthy()) $('#hostPeerStatus').textContent = 'Phone connected — controls ready';
+      else startHostOffer().catch(reportError);
+    }
+    if (state.role === 'remote' && peerHealthy()) $('#remoteStatus').textContent = 'Connected to PC';
+  });
+
   socket.on('peer-left', () => {
     if (state.role === 'host') {
-      forwardHostInput({ t:'gamepad', ...emptyPad() });
+      state.remotePresent = false;
+      releaseAll();
       closePeer(); $('#hostPeerStatus').textContent = 'Phone disconnected — waiting for another phone'; $('#hostInputStatus').textContent = 'No control data received yet'; setPill('Waiting for phone', 'working');
     } else if (state.role === 'remote') {
       closePeer(); $('#remoteStatus').textContent = 'The PC ended the session.'; setPill('PC session ended');
     }
   });
-  socket.on('connect', () => { if (!state.role) setPill('Ready'); });
-  socket.on('disconnect', () => setPill('Signaling offline'));
+
+  // Built-in bridge (native Windows server) notifications.
+  socket.on('bridge-problem', (problem) => { if (state.windows.via === 'built-in') showBridgeProblem(problem); });
+  socket.on('bridge-stopped', (info) => {
+    if (state.windows.via !== 'built-in') return;
+    state.windows.serverRefused = false;
+    setWindowsInput(false, { reason: `The built-in input bridge stopped (${info?.message || 'unknown reason'}). Reconnecting…` });
+  });
+
+  socket.on('connect', () => {
+    if (!state.role) { setPill('Ready'); return; }
+    if (!state.code || !state.token) return;
+    // Signaling reconnected: reclaim our room slot instead of re-pairing.
+    socket.emit('session:resume', { code: state.code, role: state.role, token: state.token }, (result) => {
+      if (state.role === 'host') {
+        if (!result?.ok) {
+          closePeer();
+          state.remotePresent = false;
+          toast('Signaling restarted — a new pairing code was created.');
+          if (state.stream) createRoom();
+          return;
+        }
+        state.remotePresent = Boolean(result.peer);
+        if (state.remotePresent && !peerHealthy()) startHostOffer().catch(reportError);
+        ensureWindowsInput();
+      } else if (state.role === 'remote' && !result?.ok) {
+        closePeer();
+        clearSession();
+        showJoinCard('The PC session expired — enter the code shown on the PC again.');
+        setPill('Ready');
+      }
+    });
+  });
+
+  socket.on('disconnect', () => {
+    if (!peerHealthy()) setPill('Signaling offline');
+    // The built-in bridge lives in the server, so it is unreachable until signaling reconnects.
+    if (state.role === 'host' && state.windows.via === 'built-in') {
+      setWindowsInput(false, { reason: 'Lost the connection to the server; reconnecting…' });
+    }
+  });
 
   $('#hostChoice').addEventListener('click', chooseHost);
   $('#remoteChoice').addEventListener('click', chooseRemote);
   $('#joinForm').addEventListener('submit', joinRemote);
   $('#copyAddress').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('#lanAddress').textContent); toast('Phone address copied'); } catch { toast('Copy the address shown above'); } });
-  $('#replaceShare').addEventListener('click', () => createHostSession(true).catch((error) => toast(error.message)));
+  $('#replaceShare').addEventListener('click', () => createHostSession(true).catch(reportError));
   $('#stopHost').addEventListener('click', stopHostSession);
-  $('#startBridge').addEventListener('click', enableWindowsControls);
+  $('#retryWindowsInput').addEventListener('click', () => { state.windows.serverRefused = false; ensureWindowsInput(); });
+  $('#testWindowsInput').addEventListener('click', testWindowsInput);
+  $('#monitorSelect').addEventListener('change', (event) => { state.monitorChosenByUser = true; selectMonitor(Number(event.target.value)); });
   $('#disconnectButton').addEventListener('click', disconnectRemote);
-  $('#fullscreenButton').addEventListener('click', () => { const target=$('#remoteConsole'); if(document.fullscreenElement)document.exitFullscreen?.();else target.requestFullscreen?.().catch(()=>{}); });
-  $$('.mode-tab').forEach((button) => button.addEventListener('click', () => { $$('.mode-tab').forEach((tab)=>tab.classList.toggle('active',tab===button)); const controller=button.dataset.mode==='controller';$('#touchControls').classList.toggle('hidden',controller);$('#controllerControls').classList.toggle('hidden',!controller); }));
-  $('#arrowMapping').addEventListener('change', (event) => { toast(event.target.checked ? 'Arrow-key mapping selected.' : 'WASD mapping selected.'); sendPad(); });
+  $('#fullscreenButton').addEventListener('click', () => { const target = $('#remoteConsole'); if (document.fullscreenElement) document.exitFullscreen?.(); else target.requestFullscreen?.().catch(() => {}); });
+  $$('.mode-tab').forEach((button) => button.addEventListener('click', () => {
+    $$('.mode-tab').forEach((tab) => tab.classList.toggle('active', tab === button));
+    const controller = button.dataset.mode === 'controller';
+    $('#touchControls').classList.toggle('hidden', controller);
+    $('#controllerControls').classList.toggle('hidden', !controller);
+  }));
+  $('#arrowMapping').addEventListener('change', (event) => { toast(event.target.checked ? 'Arrow-key mapping selected.' : 'WASD mapping selected.'); sendPad({ notify: false }); });
+
+  // Never leave keys held when the page is hidden or closed.
+  document.addEventListener('visibilitychange', () => { if (document.hidden && state.role === 'remote') releaseRemoteInput(); });
+  window.addEventListener('pagehide', () => {
+    if (state.role === 'host') releaseAll();
+    if (state.role === 'remote') releaseRemoteInput();
+  });
+
   initTouchpad(); initController();
 })();

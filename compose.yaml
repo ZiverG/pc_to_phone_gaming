@@ -11,5 +11,12 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      # Set this to the PC's Wi-Fi/Ethernet IPv4 address so the phone can reach the app.
+      # Set this to the PC's Wi-Fi/Ethernet address so the phone can reach the app.
+      # scripts/start-docker.ps1 sets it automatically.
       PUBLIC_URL: ${PUBLIC_URL:?Set PUBLIC_URL to this PC's LAN URL before starting Compose}
+      # Optional HTTPS: paths inside the container, e.g. /certs/key.pem and /certs/cert.pem.
+      HTTPS_KEY: ${HTTPS_KEY:-}
+      HTTPS_CERT: ${HTTPS_CERT:-}
+    volumes:
+      # Certificates stay on the host and are mounted read-only (never baked into the image).
+      - ${CERT_DIR:-./certs}:/certs:ro

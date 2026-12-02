@@ -17,6 +17,6 @@ USER node
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + process.env.PORT + '/api/network').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "const tls = Boolean(process.env.HTTPS_KEY && process.env.HTTPS_CERT); require(tls ? 'https' : 'http').get({ host: '127.0.0.1', port: process.env.PORT, path: '/api/network', rejectUnauthorized: false }, (r) => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
 CMD ["node", "server.js"]

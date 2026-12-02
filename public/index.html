@@ -55,12 +55,21 @@
             <p class="eyebrow gap">STEP 2 — ENTER CODE</p>
             <div id="pairingCode" class="pairing-code">••••••</div>
             <p class="pair-help">Choose “Phone remote”, then enter this code. A code appears after you select your screen.</p>
-            <button id="startBridge" class="secondary-button">Enable Windows controls</button>
-            <p class="bridge-note" id="bridgeNote">Controls are received but not injected until the Windows input agent is running.</p>
+            <div id="windowsInput" class="input-status" data-state="pending">
+              <div class="input-status-head"><i aria-hidden="true"></i><strong id="windowsInputLabel">Windows input: starts with the session</strong></div>
+              <p id="windowsInputDetail" class="input-status-detail">Phone input is passed to Windows automatically once a screen is shared.</p>
+              <p id="windowsInputProblem" class="input-status-problem hidden" role="alert"></p>
+              <div class="input-status-actions">
+                <button id="retryWindowsInput" class="secondary-button hidden">Retry now</button>
+                <button id="testWindowsInput" class="secondary-button hidden">Test Windows input</button>
+              </div>
+            </div>
+            <label id="monitorField" class="monitor-field hidden"><span>Control target</span><select id="monitorSelect" aria-label="Monitor that phone taps are mapped onto"></select></label>
+            <p id="surfaceWarning" class="surface-warning hidden" role="status">You are sharing a window or tab. Phone taps are mapped onto the whole selected monitor, not the window — share an entire screen for accurate clicks.</p>
           </aside>
         </div>
         <div class="host-toolbar panel">
-          <div><strong id="hostPeerStatus">Waiting for a phone</strong><span id="hostInputStatus">No control data received yet</span></div>
+          <div><strong id="hostPeerStatus">Waiting for a phone</strong><span id="hostInputStatus">No control data received yet</span><span id="hostInputCounts">Phone events: 0 received · 0 sent to Windows</span><span id="inputWarning" class="input-warning hidden" role="alert"></span></div>
           <div class="toolbar-actions"><button id="replaceShare" class="ghost-button">Change screen</button><button id="stopHost" class="danger-button">Stop session</button></div>
         </div>
       </section>
@@ -79,7 +88,9 @@
 
         <div id="remoteConsole" class="remote-console hidden">
           <div class="remote-head"><span class="live-dot"></span><strong id="remoteStatus">Connecting to PC…</strong><button id="fullscreenButton" class="icon-button" aria-label="Toggle fullscreen">⛶</button></div>
-          <div id="trackpad" class="remote-video-frame"><video id="remoteVideo" autoplay playsinline muted></video><div id="remoteEmpty" class="empty-video">Waiting for PC video…</div><div class="trackpad-hint">Drag to move cursor · tap to click</div></div>
+          <div class="remote-chips" role="status"><span id="controlsChip" class="chip" data-state="off">Controls: not connected</span><span id="pcInputChip" class="chip" data-state="unknown">PC input: waiting for PC</span></div>
+          <p id="pcInputReason" class="chip-reason hidden"></p>
+          <div id="trackpad" class="remote-video-frame"><video id="remoteVideo" autoplay playsinline muted></video><div id="remoteEmpty" class="empty-video">Waiting for PC video…</div><div class="trackpad-hint">Drag to move cursor · tap to click · two-finger tap to right-click</div></div>
           <div class="remote-mode-tabs" role="tablist"><button class="mode-tab active" data-mode="touch" role="tab">Touchpad</button><button class="mode-tab" data-mode="controller" role="tab">Controller</button></div>
 
           <section id="touchControls" class="controls-panel touch-controls">

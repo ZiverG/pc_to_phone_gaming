@@ -25,3 +25,28 @@ h1,h2,p { margin-top:0; }h1 { font-size:clamp(35px,5.1vw,62px); line-height:1.02
 .toast{position:fixed;z-index:10;left:50%;bottom:24px;translate:-50% 18px;opacity:0;pointer-events:none;transition:opacity .2s,translate .2s;border:1px solid rgba(102,230,255,.28);border-radius:999px;background:#121b33;color:#e9f2ff;padding:10px 15px;box-shadow:var(--shadow);font-size:12px}.toast.show{opacity:1;translate:-50% 0}@keyframes pulse{50%{opacity:.25}}
 @media(max-width:760px){.app-shell{width:min(100% - 24px,720px);padding-top:16px}.topbar{margin-bottom:25px}.landing{padding:51px 18px;min-height:0;border-radius:18px}.role-grid{grid-template-columns:1fr;margin-top:33px}.role-card{min-height:155px;padding:20px}.role-icon{margin-bottom:13px}.role-card b{margin-top:14px}.host-layout{grid-template-columns:1fr}.pair-panel{padding:23px}.host-toolbar{align-items:flex-start;gap:13px;flex-direction:column}.toolbar-actions{width:100%}.toolbar-actions button{flex:1}.join-card{margin-top:4vh;padding:31px 22px}.join-card form{flex-direction:column}.join-card input{padding:13px}.join-card .primary-button{padding:12px}.remote-screen{margin-inline:-6px}.remote-video-frame{border-radius:11px}.controller-grid{grid-template-columns:47px 1fr 83px 1fr 47px;gap:2px}.dpad{width:82px;height:82px}.face-buttons{width:93px;height:93px}.stick-zone{height:112px}.stick-base{width:91px;height:91px}.stick-knob{width:46px;height:46px}.shoulders button{height:38px;font-size:10px}}
 @media(max-width:390px){.controller-grid{grid-template-columns:42px 1fr 75px 1fr 42px}.dpad{width:76px;height:76px}.face-buttons{width:85px;height:85px}.stick-base{width:83px;height:83px}.stick-knob{width:42px;height:42px}}
+.monitor-field{display:grid;gap:6px;margin-top:14px;color:var(--muted);font-size:11px;font-weight:600;letter-spacing:.04em}
+.monitor-field select{width:100%;border-radius:8px;border:1px solid var(--line);padding:9px 10px;background:#202a49;color:var(--ink);font:inherit;font-size:12px;letter-spacing:0}
+.surface-warning{margin:12px 0 0;padding:9px 11px;border-radius:8px;border:1px solid rgba(255,108,132,.3);background:rgba(255,108,132,.08);color:#ffc2cd;font-size:11px;line-height:1.5}
+.input-status{margin-top:16px;padding:12px 13px;border-radius:10px;border:1px solid var(--line);background:rgba(32,42,73,.45)}
+.input-status-head{display:flex;align-items:center;gap:8px;font-size:12px}
+.input-status-head i{flex:none;width:8px;height:8px;border-radius:50%;background:#64708c}
+.input-status[data-state="on"]{border-color:rgba(98,239,173,.3)}
+.input-status[data-state="on"] .input-status-head i{background:var(--good);box-shadow:0 0 10px var(--good)}
+.input-status[data-state="off"]{border-color:rgba(255,108,132,.4);background:rgba(255,108,132,.07)}
+.input-status[data-state="off"] .input-status-head i{background:var(--danger)}
+.input-status[data-state="pending"] .input-status-head i{background:#ffd56a;animation:pulse 1s infinite}
+.input-status-detail{margin:7px 0 0;color:var(--muted);font-size:11px;line-height:1.5}
+.input-status[data-state="off"] .input-status-detail{color:#ffc2cd}
+.input-status-problem{margin:8px 0 0;padding:7px 9px;border-radius:7px;background:rgba(255,213,106,.1);border:1px solid rgba(255,213,106,.3);color:#ffe6a6;font-size:11px;line-height:1.5}
+.input-status-actions{display:flex;gap:8px;margin-top:10px}
+.input-status-actions .secondary-button{flex:1;width:auto;padding:8px 10px;font-size:11px}
+.host-toolbar .input-warning{margin-top:7px;padding:6px 9px;border-radius:7px;background:rgba(255,108,132,.12);border:1px solid rgba(255,108,132,.35);color:#ffc2cd;font-size:11px}
+.remote-chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 9px;padding:0 3px}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:4px 9px;font:500 10px 'DM Mono',monospace;letter-spacing:.04em;color:var(--muted)}
+.chip::before{content:"";width:6px;height:6px;border-radius:50%;background:#64708c}
+.chip[data-state="on"]{color:#b9ffda;border-color:rgba(98,239,173,.3)}
+.chip[data-state="on"]::before{background:var(--good)}
+.chip[data-state="off"]{color:#ffc2cd;border-color:rgba(255,108,132,.35)}
+.chip[data-state="off"]::before{background:var(--danger)}
+.chip-reason{margin:-3px 3px 10px;color:#ffc2cd;font-size:11px;line-height:1.45}
