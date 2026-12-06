@@ -88,10 +88,13 @@
         </div>
 
         <div id="remoteConsole" class="remote-console hidden">
+          <div class="remote-status-area">
           <div class="remote-head"><span class="live-dot"></span><strong id="remoteStatus">Connecting to PC…</strong><button id="fullscreenButton" class="icon-button" aria-label="Toggle fullscreen">⛶</button></div>
           <div class="remote-chips" role="status"><span id="controlsChip" class="chip" data-state="off">Controls: not connected</span><span id="pcInputChip" class="chip" data-state="unknown">PC input: waiting for PC</span><span id="pathChip" class="chip" data-state="unknown">Link: not connected</span></div>
           <p id="pcInputReason" class="chip-reason hidden"></p>
+          </div>
           <div id="trackpad" class="remote-video-frame"><video id="remoteVideo" autoplay playsinline muted></video><div id="remoteEmpty" class="empty-video">Waiting for PC video…</div><div class="trackpad-hint">Drag to move cursor · tap to click · two-finger tap to right-click</div></div>
+          <div class="remote-controls-area">
           <div class="remote-mode-tabs" role="tablist"><button class="mode-tab active" data-mode="touch" role="tab">Touchpad</button><button class="mode-tab" data-mode="controller" role="tab">Controller</button></div>
 
           <section id="touchControls" class="controls-panel touch-controls">
@@ -113,6 +116,7 @@
             <p class="controller-help" id="controllerHelp">Pair an Xbox/PlayStation controller to this phone, then press a button. Its physical buttons and sticks are transmitted automatically.</p>
           </section>
           <button id="disconnectButton" class="disconnect-link">Disconnect</button>
+          </div>
         </div>
       </section>
     </main>

@@ -57,3 +57,41 @@ h1,h2,p { margin-top:0; }h1 { font-size:clamp(35px,5.1vw,62px); line-height:1.02
 .video-mode{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .video-mode button{border:0;background:transparent;color:var(--muted);padding:10px 11px;font-size:12px;font-weight:600}
 .video-mode button.active{background:#202a49;color:var(--ink)}
+
+/* Phone remote: the PC video takes all the height the controls leave, so it
+   scales with the screen. Portrait stacks status / video / controls; a phone
+   held sideways puts the controls in a column beside the video. */
+.app-shell:has(#remoteConsole:not(.hidden)){min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;padding-bottom:max(12px,env(safe-area-inset-bottom))}
+.app-shell:has(#remoteConsole:not(.hidden)) .topbar{flex:none;margin-bottom:12px}
+.app-shell:has(#remoteConsole:not(.hidden)) #remoteScreen{flex:1;display:flex;flex-direction:column;min-height:0}
+.remote-console{display:flex;flex-direction:column;flex:1;min-height:0;width:100%;max-width:960px}
+.remote-video-frame{flex:1 0 auto;min-height:0}
+.remote-controls-area{flex:none}
+.remote-console:fullscreen{padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));background:#090d19;overflow-y:auto}
+.remote-console::backdrop{background:#090d19}
+@media (orientation:landscape) and (max-height:560px){
+  .app-shell:has(#remoteConsole:not(.hidden)){width:100%;height:100vh;height:100dvh;min-height:0;padding:max(6px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(6px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left))}
+  .app-shell:has(#remoteConsole:not(.hidden)) .topbar{display:none}
+  .remote-screen{margin-inline:0}
+  .remote-console{display:grid;grid-template-columns:minmax(0,1fr) clamp(250px,34vw,340px);grid-template-rows:auto minmax(0,1fr);grid-template-areas:"video status" "video controls";column-gap:10px;max-width:none}
+  .remote-console:has(#controllerControls:not(.hidden)){grid-template-columns:minmax(0,1fr) clamp(300px,46vw,420px)}
+  .remote-console:fullscreen{overflow:hidden}
+  .remote-video-frame{grid-area:video;aspect-ratio:auto;height:100%}
+  .remote-status-area{grid-area:status}
+  .remote-controls-area{grid-area:controls;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+  .remote-head{margin-bottom:6px}
+  .remote-chips{gap:4px;margin-bottom:4px}
+  .chip{padding:3px 7px;font-size:9px}
+  .remote-mode-tabs{margin-top:2px}
+  .mode-tab{padding:7px 12px}
+  .controls-panel{padding-top:10px}
+  .controller-grid{min-height:0;grid-template-columns:44px 1fr 80px 1fr 44px;gap:2px}
+  .stick-zone{height:100px}
+  .stick-base{width:84px;height:84px}
+  .stick-knob{width:42px;height:42px}
+  .dpad{width:78px;height:78px}
+  .face-buttons{width:86px;height:86px}
+  .shoulders button{height:34px;font-size:10px}
+  .controller-help{display:none}
+  .disconnect-link{margin-top:10px}
+}
