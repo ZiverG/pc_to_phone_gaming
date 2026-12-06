@@ -7,12 +7,16 @@
  *
  * Only pages served by this app on this PC may connect: origins whose host is
  * localhost or one of this PC's own IP addresses, on the app port (APP_PORT,
- * default 3000). INPUT_AGENT_ORIGINS adds exact origins (comma-separated).
+ * default 3000), plus the https://<pc>.<tailnet>.ts.net site that
+ * `tailscale serve` publishes for the app. INPUT_AGENT_ORIGINS adds exact
+ * origins (comma-separated).
  */
 const http = require('http');
 const os = require('os');
 const { Server } = require('socket.io');
 const { InputBridge, bridgeSupported } = require('./bridge-process');
+const { StunResponder } = require('./stun-server');
+const { tailscaleUrl } = require('./tailscale');
 
 const PORT = Number(process.env.INPUT_AGENT_PORT || 3210);
 const APP_PORT = String(process.env.APP_PORT || 3000);
@@ -38,8 +42,11 @@ function thisPcHosts() {
   return hosts;
 }
 
-/** Checked on every connection, so a changed Wi-Fi address is picked up without a restart. */
-function originAllowed(origin) {
+/**
+ * Checked on every connection, so a changed Wi-Fi address or a newly set up
+ * `tailscale serve` site is picked up without a restart.
+ */
+async function originAllowed(origin) {
   if (typeof origin !== 'string') return false;
   if (extraOrigins.has(origin)) return true;
   let url;
@@ -48,9 +55,17 @@ function originAllowed(origin) {
   } catch {
     return false;
   }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
   const port = url.port || (url.protocol === 'https:' ? '443' : '80');
-  return (url.protocol === 'http:' || url.protocol === 'https:') && port === APP_PORT && thisPcHosts().has(url.hostname);
+  if (port === APP_PORT && thisPcHosts().has(url.hostname)) return true;
+  // The https://<pc>.<tailnet>.ts.net site that `tailscale serve` proxies to this app.
+  const servedUrl = await tailscaleUrl(APP_PORT).catch(() => null);
+  return Boolean(servedUrl) && url.origin === new URL(servedUrl).origin;
 }
+
+// Under Docker this native process also answers STUN on the PC's Tailscale
+// address, so the phone can connect from outside the home network.
+const stunResponder = process.env.STUN_RESPONDER !== '0' ? new StunResponder({ log: console }).start() : null;
 
 const bridge = new InputBridge({ log: console });
 bridge.ready.then(() => console.log(`Windows input bridge is ready${bridge.dryRun ? ' (DRY RUN: nothing will be injected)' : ''}.`), () => {});
@@ -73,13 +88,14 @@ const server = http.createServer((request, response) => {
 const io = new Server(server, {
   serveClient: false,
   transports: ['websocket'],
-  cors: { origin: (origin, callback) => callback(null, originAllowed(origin)) },
+  cors: { origin: (origin, callback) => originAllowed(origin).then((allowed) => callback(null, allowed)) },
   // Browsers always send Origin on WebSocket upgrades; reject any page that is
   // not this app opened on this PC (this also blocks other websites).
   allowRequest: (request, callback) => {
-    const allowed = originAllowed(request.headers.origin);
-    if (!allowed) console.warn(`Refused a connection from origin ${request.headers.origin || '(none)'}.`);
-    callback(null, allowed);
+    originAllowed(request.headers.origin).then((allowed) => {
+      if (!allowed) console.warn(`Refused a connection from origin ${request.headers.origin || '(none)'}.`);
+      callback(null, allowed);
+    });
   },
 });
 
@@ -106,7 +122,7 @@ io.on('connection', (socket) => {
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`Windows input agent ready at http://127.0.0.1:${PORT}`);
-  console.log(`Accepting the host page from localhost or this PC's addresses on port ${APP_PORT}${extraOrigins.size ? `, plus ${[...extraOrigins].join(', ')}` : ''}.`);
+  console.log(`Accepting the host page from localhost or this PC's addresses on port ${APP_PORT}, the Tailscale serve address${extraOrigins.size ? `, plus ${[...extraOrigins].join(', ')}` : ''}.`);
   console.log('Keep this window open while using the phone remote.');
 });
 
@@ -115,6 +131,7 @@ function shutdown() {
   if (stopping) return;
   stopping = true;
   io.close();
+  stunResponder?.stop();
   bridge.stop();
   // Give the bridge a moment to release held input, then exit regardless.
   setTimeout(() => process.exit(), 1500).unref();

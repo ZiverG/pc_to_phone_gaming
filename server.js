@@ -7,6 +7,8 @@ const os = require('os');
 const express = require('express');
 const { Server } = require('socket.io');
 const { InputBridge, bridgeSupported } = require('./host/bridge-process');
+const { isTailscaleIPv4, tailscaleIPv4, tailscaleUrl } = require('./host/tailscale');
+const { StunResponder, STUN_PORT } = require('./host/stun-server');
 
 /** Minimal .env support (no dependency). Real environment variables win. */
 function loadEnvFile(file) {
@@ -55,13 +57,28 @@ function lanUrls() {
   const urls = [];
   for (const addresses of Object.values(os.networkInterfaces())) {
     for (const address of addresses || []) {
-      if (address.family === 'IPv4' && !address.internal) urls.push(`${scheme}://${address.address}:${PORT}`);
+      // Skip link-local and Tailscale addresses: phones reach Tailscale through `tailscale serve`.
+      const usable = address.family === 'IPv4' && !address.internal && !address.address.startsWith('169.254.') && !isTailscaleIPv4(address.address);
+      if (usable) urls.push(`${scheme}://${address.address}:${PORT}`);
     }
   }
   return urls;
 }
 
-app.get('/api/network', (_req, res) => res.json({ urls: lanUrls() }));
+app.get('/api/network', async (_req, res) => {
+  res.json({ urls: lanUrls(), tailscale: await tailscaleUrl(PORT) });
+});
+
+/**
+ * ICE servers for both browsers. Over Tailscale they ask the STUN responder on
+ * the PC's Tailscale address, which lets WebRTC connect directly across the
+ * tailnet; without Tailscale the list is empty and only the LAN is used.
+ */
+app.get('/api/rtc-config', (_req, res) => {
+  const ip = tailscaleIPv4();
+  res.set('Cache-Control', 'no-store');
+  res.json({ iceServers: ip ? [{ urls: `stun:${ip}:${STUN_PORT}` }] : [] });
+});
 
 // --- Built-in Windows input bridge (native runs only) --------------------------
 
@@ -95,6 +112,20 @@ async function startInputBridge() {
     return { ok: false, reason: 'bridge-failed', error: error.message };
   }
   return { ok: true, alreadyRunning, monitors: bridge.monitors, dryRun: bridge.dryRun };
+}
+
+/**
+ * Connections relayed by a proxy on this PC (`tailscale serve`) arrive from
+ * 127.0.0.1 but come from another device; the proxy marks them with headers.
+ */
+function viaProxy(headers = {}) {
+  return Boolean(headers['x-forwarded-for'] || headers['tailscale-user-login'] || headers['tailscale-headers-info'] || headers.forwarded);
+}
+
+/** The device's own address, also for connections relayed by `tailscale serve`. */
+function clientAddress(socket) {
+  const forwarded = String(socket.handshake.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || socket.handshake.address;
 }
 
 /** True for loopback and for this PC's own addresses (the PC's browser opening the LAN URL). */
@@ -220,8 +251,9 @@ io.on('connection', (socket) => {
   // Only the PC's own browser may drive the built-in bridge. Phones (and any
   // other LAN device) arrive from another address and are refused, whatever
   // role they claim. Under Docker the built-in bridge is unavailable, so the
-  // host page uses the Windows input agent instead.
-  socket.data.local = isLocalAddress(socket.handshake.address);
+  // host page uses the Windows input agent instead. Phones relayed by
+  // `tailscale serve` arrive from 127.0.0.1 but carry proxy headers.
+  socket.data.local = isLocalAddress(socket.handshake.address) && !viaProxy(socket.handshake.headers);
 
   socket.on('host:create', (ack) => {
     detach(socket, { grace: false });
@@ -234,7 +266,7 @@ io.on('connection', (socket) => {
 
   socket.on('remote:join', (rawCode, ack) => {
     detach(socket, { grace: false });
-    const ip = socket.handshake.address;
+    const ip = clientAddress(socket);
     if (joinLimited(ip)) return reply(ack, { ok: false, error: 'Too many attempts. Wait a minute, then try again.' });
     const code = normaliseCode(rawCode);
     const room = rooms.get(code);
@@ -326,18 +358,27 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => detach(socket, { grace: true }));
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+// Over Tailscale, browsers need a STUN responder on the PC's Tailscale address.
+// It must run natively on Windows; under Docker the input agent provides it.
+const stunResponder = bridgeSupported() && process.env.STUN_RESPONDER !== '0'
+  ? new StunResponder({ log: console }).start()
+  : null;
+
+server.listen(PORT, '0.0.0.0', async () => {
   console.log(`LAN Screen Controller is ready on ${scheme}://localhost:${PORT}`);
-  for (const url of lanUrls()) console.log(`Phone address: ${url}`);
+  for (const url of lanUrls()) console.log(`Phone address (same Wi-Fi): ${url}`);
+  const remoteUrl = await tailscaleUrl(PORT);
+  if (remoteUrl) console.log(`Phone address (anywhere, Tailscale): ${remoteUrl}`);
   console.log('Open localhost on the PC and one phone address above on the phone.');
   if (process.env.PUBLIC_URL && !process.env.PUBLIC_URL.startsWith(`${scheme}://`)) {
     console.warn(`Warning: PUBLIC_URL does not start with ${scheme}:// but the server is running ${usingHttps ? 'with' : 'without'} HTTPS.`);
   }
-  if (!usingHttps) console.log('Tip: configure HTTPS_KEY and HTTPS_CERT for reliable Bluetooth controller access on phones.');
+  if (!usingHttps && !remoteUrl) console.log('Tip: use HTTPS (or Tailscale, see README) for Bluetooth controller access on phones.');
 });
 
 function shutdown() {
   inputBridge?.stop();
+  stunResponder?.stop();
   io.close();
   setTimeout(() => process.exit(), 1500).unref();
 }

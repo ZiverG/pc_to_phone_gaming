@@ -6,7 +6,8 @@
   const WINDOWS_RETRY_MS = 3000;
   const AXES = ['lx', 'ly', 'rx', 'ry', 'lt', 'rt'];
   const PHONE_INPUT_TYPES = new Set(['key', 'text', 'pointer', 'mouse', 'wheel', 'gamepad']);
-  const rtcConfig = { iceServers: [] }; // LAN-only by design. Add STUN/TURN for an internet deployment.
+  const VIDEO_MODE_KEY = 'lancast-video-mode';
+  const DEGRADATION = { motion: 'maintain-framerate', detail: 'maintain-resolution' };
 
   const socket = io();
   const state = {
@@ -37,6 +38,8 @@
       retryTimer: 0,
       problemTimer: 0,
     },
+    videoMode: readVideoMode(), // 'motion' (Smooth) or 'detail' (Sharp)
+    pathTimer: 0,
     // Remote
     virtualPad: emptyPad(),
     physicalPad: emptyPad(),
@@ -57,12 +60,36 @@
   function peerHealthy() { return state.pc?.connectionState === 'connected' && state.channel?.readyState === 'open'; }
   function clearSession() { state.code = null; state.token = null; }
   function pageIsLocalhost() { return ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname); }
+  function readVideoMode() { try { return localStorage.getItem(VIDEO_MODE_KEY) === 'detail' ? 'detail' : 'motion'; } catch { return 'motion'; } }
 
   // --- WebRTC -----------------------------------------------------------------
 
-  function makePeer() {
+  /** Only STUN servers are accepted (they reveal addresses, never relay data). */
+  function sanitizeIceServers(list) {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((server) => server && [].concat(server.urls).every((url) => typeof url === 'string' && /^stuns?:/i.test(url)))
+      .map((server) => ({ urls: server.urls }))
+      .slice(0, 4);
+  }
+
+  /**
+   * Over Tailscale the server returns a STUN server on the PC's Tailscale
+   * address, so both browsers learn tailnet addresses they can connect on.
+   * The host passes the same list to the phone inside its offer.
+   */
+  async function loadIceServers() {
+    try {
+      const response = await fetch('/api/rtc-config', { cache: 'no-store' });
+      return sanitizeIceServers((await response.json()).iceServers);
+    } catch {
+      return [];
+    }
+  }
+
+  function makePeer(iceServers = []) {
     closePeer();
-    const pc = new RTCPeerConnection(rtcConfig);
+    const pc = new RTCPeerConnection({ iceServers });
     state.pc = pc;
     pc.onicecandidate = ({ candidate }) => { if (candidate && state.pc === pc) signal({ type: 'candidate', candidate }); };
     pc.onconnectionstatechange = () => { if (state.pc === pc) handleConnectionState(pc.connectionState); };
@@ -78,6 +105,9 @@
 
   function closePeer() {
     clearTimeout(state.restartTimer);
+    clearInterval(state.pathTimer);
+    state.pathTimer = 0;
+    renderLinkPath(null);
     const hadChannel = Boolean(state.channel);
     if (state.channel) { try { state.channel.close(); } catch {} }
     if (state.pc) { try { state.pc.close(); } catch {} }
@@ -89,8 +119,14 @@
   function handleConnectionState(current) {
     if (current === 'connected') {
       setPill('Direct link', 'live');
-      if (state.role === 'host') $('#hostPeerStatus').textContent = 'Phone connected — direct WebRTC link live';
+      if (state.role === 'host') {
+        $('#hostPeerStatus').textContent = 'Phone connected — direct WebRTC link live';
+        applyVideoMode();
+      }
       if (state.role === 'remote') $('#remoteStatus').textContent = 'Connected to PC';
+      refreshLinkPath();
+      clearInterval(state.pathTimer);
+      state.pathTimer = setInterval(refreshLinkPath, 5000);
       return;
     }
     if (current === 'disconnected') {
@@ -108,6 +144,43 @@
       }
       if (state.role === 'remote') $('#remoteStatus').textContent = 'Connection lost — waiting for the PC to reconnect…';
     }
+  }
+
+  function isTailnetAddress(address = '') {
+    const parts = String(address).split('.').map(Number);
+    if (parts.length === 4) return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+    return /^fd7a:115c:a1e0:/i.test(String(address));
+  }
+
+  /** Which path the selected ICE candidate pair uses: Local network, Tailscale, … */
+  async function linkPath(pc) {
+    const stats = await pc.getStats();
+    const byId = new Map();
+    stats.forEach((report) => byId.set(report.id, report));
+    let pair = null;
+    stats.forEach((report) => { if (report.type === 'transport' && report.selectedCandidatePairId) pair = byId.get(report.selectedCandidatePairId) || pair; });
+    if (!pair) stats.forEach((report) => { if (!pair && report.type === 'candidate-pair' && report.state === 'succeeded' && report.nominated) pair = report; });
+    if (!pair) return null;
+    const local = byId.get(pair.localCandidateId) || {};
+    const remote = byId.get(pair.remoteCandidateId) || {};
+    if ([local.address || local.ip, remote.address || remote.ip].some(isTailnetAddress)) return 'Tailscale';
+    if (local.candidateType === 'relay' || remote.candidateType === 'relay') return 'relay server';
+    return 'Local network';
+  }
+
+  async function refreshLinkPath() {
+    const pc = state.pc;
+    if (!pc || pc.connectionState !== 'connected') return;
+    let path = null;
+    try { path = await linkPath(pc); } catch {}
+    if (state.pc === pc) renderLinkPath(path);
+  }
+
+  function renderLinkPath(path) {
+    const chip = $('#pathChip');
+    chip.dataset.state = path ? 'on' : 'unknown';
+    chip.textContent = path ? `Link: ${path}` : 'Link: not connected';
+    $('#hostLinkPath').textContent = path ? `Link: ${path}` : '';
   }
 
   /** Host only: rebuild the peer connection if the phone is still paired. */
@@ -189,7 +262,8 @@
       if (payload.type === 'candidate') {
         await addOrQueueCandidate(payload.candidate);
       } else if (payload.type === 'offer' && state.role === 'remote') {
-        const pc = makePeer();
+        // Synchronous on purpose: candidates that follow the offer must find this connection.
+        const pc = makePeer(sanitizeIceServers(payload.iceServers));
         await pc.setRemoteDescription(payload.sdp);
         await drainCandidates();
         const answer = await pc.createAnswer();
@@ -238,6 +312,7 @@
     state.monitorChosenByUser = false;
     updateSurfaceWarning();
     autoSelectMonitor();
+    applyVideoMode();
 
     if (!replace) {
       createRoom();
@@ -272,13 +347,47 @@
 
   async function startHostOffer() {
     if (!state.stream || state.role !== 'host') return;
-    const pc = makePeer();
+    const iceServers = await loadIceServers();
+    if (!state.stream || state.role !== 'host') return;
+    const pc = makePeer(iceServers);
     state.stream.getTracks().forEach((track) => pc.addTrack(track, state.stream));
     // Reliable + ordered: a lost or reordered key-up/mouse-up would leave input stuck.
     attachChannel(pc.createDataChannel('controls'));
+    applyVideoMode();
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    if (state.pc === pc) signal({ type: 'offer', sdp: pc.localDescription });
+    if (state.pc === pc) signal({ type: 'offer', sdp: pc.localDescription, iceServers });
+  }
+
+  // --- Host: video quality when bandwidth is short ------------------------------
+
+  /** Smooth ('motion') keeps the frame rate for games; Sharp ('detail') keeps resolution for text. */
+  function applyVideoMode() {
+    const mode = state.videoMode;
+    const track = state.stream?.getVideoTracks()[0];
+    if (track && 'contentHint' in track) track.contentHint = mode;
+    const sender = state.pc?.getSenders().find((s) => s.track?.kind === 'video');
+    if (sender) {
+      try {
+        const parameters = sender.getParameters();
+        parameters.degradationPreference = DEGRADATION[mode];
+        sender.setParameters(parameters).catch(() => {});
+      } catch {
+        // Older browsers: contentHint alone already steers the encoder.
+      }
+    }
+    $$('[data-video-mode]').forEach((button) => {
+      const active = button.dataset.videoMode === mode;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  function setVideoMode(mode) {
+    state.videoMode = mode === 'detail' ? 'detail' : 'motion';
+    try { localStorage.setItem(VIDEO_MODE_KEY, state.videoMode); } catch {}
+    applyVideoMode();
+    toast(state.videoMode === 'motion' ? 'Smooth: keeps the frame rate when bandwidth is short.' : 'Sharp: keeps full resolution when bandwidth is short.');
   }
 
   function stopHostSession() {
@@ -554,13 +663,24 @@
     $('#surfaceWarning').classList.toggle('hidden', !warn);
   }
 
+  /** Shows the phone addresses: same Wi-Fi, and (when published) anywhere via Tailscale. */
   async function getLanAddress() {
-    const { protocol, hostname, port } = location;
-    if (!pageIsLocalhost()) { $('#lanAddress').textContent = `${protocol}//${hostname}${port ? `:${port}` : ''}`; return; }
+    let info = null;
+    try { info = await fetch('/api/network').then((response) => response.json()); } catch {}
+    const sameNetwork = info?.urls?.[0] || (pageIsLocalhost() ? '' : `${location.protocol}//${location.host}`);
+    $('#lanAddress').textContent = sameNetwork || 'Use the phone address shown in the terminal';
+    const anywhere = info?.tailscale || '';
+    $('#tailscaleAddress').textContent = anywhere;
+    $('#tailscaleRow').classList.toggle('hidden', !anywhere);
+  }
+
+  async function copyText(selector, label) {
     try {
-      const result = await fetch('/api/network').then((response) => response.json());
-      $('#lanAddress').textContent = result.urls?.[0] || 'No LAN address found — use terminal address';
-    } catch { $('#lanAddress').textContent = 'Use the phone address shown in terminal'; }
+      await navigator.clipboard.writeText($(selector).textContent);
+      toast(`${label} copied`);
+    } catch {
+      toast('Copy the address shown above');
+    }
   }
 
   async function chooseHost() {
@@ -972,7 +1092,9 @@
   $('#hostChoice').addEventListener('click', chooseHost);
   $('#remoteChoice').addEventListener('click', chooseRemote);
   $('#joinForm').addEventListener('submit', joinRemote);
-  $('#copyAddress').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('#lanAddress').textContent); toast('Phone address copied'); } catch { toast('Copy the address shown above'); } });
+  $('#copyAddress').addEventListener('click', () => copyText('#lanAddress', 'Phone address'));
+  $('#copyTailscale').addEventListener('click', () => copyText('#tailscaleAddress', 'Tailscale address'));
+  $$('[data-video-mode]').forEach((button) => button.addEventListener('click', () => setVideoMode(button.dataset.videoMode)));
   $('#replaceShare').addEventListener('click', () => createHostSession(true).catch(reportError));
   $('#stopHost').addEventListener('click', stopHostSession);
   $('#retryWindowsInput').addEventListener('click', () => { state.windows.serverRefused = false; ensureWindowsInput(); });
@@ -995,5 +1117,6 @@
     if (state.role === 'remote') releaseRemoteInput();
   });
 
+  applyVideoMode(); // show the remembered Smooth/Sharp choice
   initTouchpad(); initController();
 })();

@@ -4,7 +4,9 @@ param(
   # Folder holding cert.pem and key.pem. When both exist, the app runs with HTTPS.
   [string]$CertDir,
   # Skip starting the Windows input agent (phone input will not reach Windows).
-  [switch]$NoAgent
+  [switch]$NoAgent,
+  # Skip the Tailscale setup (the phone then only works on the same Wi-Fi).
+  [switch]$NoTailscale
 )
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -84,6 +86,16 @@ if (-not $ipv4) {
 $useHttps = (Test-Path (Join-Path $CertDir 'cert.pem')) -and (Test-Path (Join-Path $CertDir 'key.pem'))
 $scheme = if ($useHttps) { 'https' } else { 'http' }
 
+# Tailscale: publish the app in the tailnet so the phone also works away from home.
+$tailscale = $null
+if (-not $NoTailscale) {
+  try {
+    $tailscale = & (Join-Path $PSScriptRoot 'tailscale-setup.ps1') -AppPort 3000
+  } catch {
+    Write-Warning "Tailscale setup failed: $($_.Exception.Message)"
+  }
+}
+
 $agentProcess = $null
 if ($NoAgent) {
   Write-Warning 'Skipping the Windows input agent (-NoAgent): phone input will not reach Windows until you run "npm run agent".'
@@ -93,7 +105,7 @@ if ($NoAgent) {
 
 # Set the Compose variables for this run only, then restore the caller's
 # environment so a later `npm start` in the same terminal is unaffected.
-$names = @('PUBLIC_URL', 'HTTPS_KEY', 'HTTPS_CERT', 'CERT_DIR')
+$names = @('PUBLIC_URL', 'HTTPS_KEY', 'HTTPS_CERT', 'CERT_DIR', 'TAILSCALE_IP', 'TAILSCALE_URL')
 $saved = @{}
 foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 
@@ -105,10 +117,19 @@ if ($useHttps) {
 } else {
   Remove-Item Env:HTTPS_KEY, Env:HTTPS_CERT -ErrorAction SilentlyContinue
 }
+# The container can't see this PC's Tailscale adapter, so pass what it needs.
+Remove-Item Env:TAILSCALE_IP, Env:TAILSCALE_URL -ErrorAction SilentlyContinue
+if ($tailscale -and $tailscale.Ip) { $env:TAILSCALE_IP = $tailscale.Ip }
+if ($tailscale -and $tailscale.Url) { $env:TAILSCALE_URL = $tailscale.Url }
 
 Write-Host ''
-Write-Host "On this PC open:  ${scheme}://localhost:3000" -ForegroundColor Cyan
-Write-Host "On the phone open: $env:PUBLIC_URL" -ForegroundColor Cyan
+Write-Host "On this PC open:                ${scheme}://localhost:3000" -ForegroundColor Cyan
+Write-Host "On the phone (same Wi-Fi):      $env:PUBLIC_URL" -ForegroundColor Cyan
+if ($env:TAILSCALE_URL) {
+  Write-Host "On the phone (anywhere):        $env:TAILSCALE_URL   (Tailscale on, same account)" -ForegroundColor Cyan
+} elseif (-not $NoTailscale) {
+  Write-Host 'On the phone (anywhere):        not available yet - see the Tailscale messages above.' -ForegroundColor Yellow
+}
 if (-not $useHttps) {
   Write-Host 'HTTPS is off (no cert.pem/key.pem found). Bluetooth controllers on the phone may not be detected.' -ForegroundColor Yellow
 }

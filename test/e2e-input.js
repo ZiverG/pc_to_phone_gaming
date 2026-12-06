@@ -14,10 +14,12 @@ const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { tailscaleIPv4 } = require('../host/tailscale');
 
 const ROOT = path.join(__dirname, '..');
 const DOCKER_LIKE_PORT = 3999; // built-in bridge disabled: the agent is required (as under Docker)
 const NATIVE_PORT = 3998; // native server with the built-in bridge
+const OTHER_NETWORK_PORT = 3997; // phone on "another network": STUN-derived addresses only
 const AGENT_HEALTH = 'http://127.0.0.1:3210/health';
 const PROFILE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'lan-controller-e2e-'));
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -41,7 +43,10 @@ function findBrowser() {
 
 function lanIp() {
   for (const list of Object.values(os.networkInterfaces())) {
-    for (const address of list || []) if (address.family === 'IPv4' && !address.internal) return address.address;
+    for (const address of list || []) {
+      const usable = address.family === 'IPv4' && !address.internal && !address.address.startsWith('169.254.') && !address.address.startsWith('100.');
+      if (usable) return address.address;
+    }
   }
   throw new Error('No LAN IPv4 address found (the phone page needs one).');
 }
@@ -111,12 +116,13 @@ function agentReady(what) {
 
 // --- Minimal DevTools-protocol client --------------------------------------------
 
-async function openBrowser(name, debugPort) {
+async function openBrowser(name, debugPort, { hideLocalIps = false } = {}) {
   spawnTracked(findBrowser(), [
     '--headless=new', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${path.join(PROFILE_ROOT, name)}`,
     '--no-first-run', '--no-default-browser-check', '--remote-allow-origins=*',
-    '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required',
-    '--window-size=1280,800', 'about:blank',
+    // Chrome hides local addresses behind ".local" names by default; phases A/B turn that off for speed.
+    ...(hideLocalIps ? [] : ['--disable-features=WebRtcHideLocalIpsWithMdns']),
+    '--autoplay-policy=no-user-gesture-required', '--window-size=1280,800', 'about:blank',
   ], { stdio: 'ignore' });
   const target = await waitFor(async () => (await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()).find((t) => t.type === 'page'), `${name} browser`);
   const ws = new WebSocket(target.webSocketDebuggerUrl);
@@ -186,6 +192,44 @@ const SCREEN_STUB = `
     track.getSettings = () => ({ ...original(), displaySurface: 'monitor', width: 1920, height: 1080 });
     return stream;
   };`;
+
+// Simulates the phone being on another network (e.g. mobile data + Tailscale):
+// host candidates (the LAN path) are dropped on both sides, so only addresses
+// learned from the STUN responder are left. Also records connections for getStats.
+const OTHER_NETWORK = `(() => {
+  const keep = (text) => !/ typ host( |$)/.test(text || '');
+  const originalAdd = RTCPeerConnection.prototype.addIceCandidate;
+  RTCPeerConnection.prototype.addIceCandidate = function (candidate, ...rest) {
+    if (candidate && candidate.candidate && !keep(candidate.candidate)) return Promise.resolve();
+    return originalAdd.call(this, candidate, ...rest);
+  };
+  const originalSet = RTCPeerConnection.prototype.setRemoteDescription;
+  RTCPeerConnection.prototype.setRemoteDescription = function (description, ...rest) {
+    if (description && description.sdp) {
+      const sdp = description.sdp.split('\\r\\n').filter((line) => !line.startsWith('a=candidate:') || keep(line)).join('\\r\\n');
+      description = { type: description.type, sdp };
+    }
+    return originalSet.call(this, description, ...rest);
+  };
+  const Original = window.RTCPeerConnection;
+  window.__connections = [];
+  window.RTCPeerConnection = function (...args) { const pc = new Original(...args); window.__connections.push(pc); return pc; };
+  window.RTCPeerConnection.prototype = Original.prototype;
+})();`;
+
+const SELECTED_PAIR = `(async () => {
+  const pc = window.__connections[window.__connections.length - 1];
+  if (!pc || pc.connectionState !== 'connected') return null;
+  const stats = await pc.getStats();
+  const byId = new Map();
+  stats.forEach((report) => byId.set(report.id, report));
+  let pair = null;
+  stats.forEach((report) => { if (report.type === 'transport' && report.selectedCandidatePairId) pair = byId.get(report.selectedCandidatePairId); });
+  if (!pair) return null;
+  const local = byId.get(pair.localCandidateId) || {};
+  const remote = byId.get(pair.remoteCandidateId) || {};
+  return { local: local.candidateType, remote: remote.candidateType, address: remote.address || remote.ip || '' };
+})()`;
 
 async function startHostSession(host, url) {
   await host.send('Page.navigate', { url });
@@ -330,6 +374,35 @@ async function main() {
   check('tap via built-in bridge', lines.includes('mouse left down') && lines.includes('mouse left up'), lines);
   lines = await bridgeLines('server', () => host.eval(`document.querySelector('#testWindowsInput').click()`), 1200);
   check('"Test Windows input" via built-in bridge', lines.includes('nudge'), lines);
+
+  // === Phase C: phone on another network (what Tailscale needs) ================
+  console.log('--- Phase C: phone on another network (no LAN path; STUN-derived addresses only)');
+  const stunIp = tailscaleIPv4() || lan;
+  startServer(OTHER_NETWORK_PORT, { TAILSCALE_IP: stunIp });
+  await waitFor(async () => (await httpStatus(`http://127.0.0.1:${OTHER_NETWORK_PORT}/api/network`)) === 200, 'server C');
+  const rtc = await (await fetch(`http://127.0.0.1:${OTHER_NETWORK_PORT}/api/rtc-config`)).json();
+  check('rtc-config offers the STUN responder', rtc.iceServers?.[0]?.urls === `stun:${stunIp}:3478`, rtc);
+  const host2 = await openBrowser('host-remote', 9335, { hideLocalIps: true });
+  const phone2 = await openBrowser('phone-remote', 9336, { hideLocalIps: true });
+  await host2.send('Page.addScriptToEvaluateOnNewDocument', { source: SCREEN_STUB + OTHER_NETWORK });
+  await phone2.send('Page.addScriptToEvaluateOnNewDocument', { source: OTHER_NETWORK });
+  await phone2.send('Emulation.setDeviceMetricsOverride', { width: 412, height: 915, deviceScaleFactor: 2, mobile: true });
+  await phone2.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  const codeC = await startHostSession(host2, `http://localhost:${OTHER_NETWORK_PORT}/`);
+  await host2.until(`document.querySelector('#windowsInput').dataset.state === 'on'`, 'built-in bridge (C)', 30000);
+  if (!check('phase C bridge is in dry-run mode (safety gate)', /\(dry run\)/.test(await host2.text('#windowsInputLabel')))) throw new Error('refusing to continue without dry-run');
+  await joinFromPhone(phone2, `http://${lan}:${OTHER_NETWORK_PORT}/`, codeC);
+  const pair = await host2.until(SELECTED_PAIR, 'selected candidate pair');
+  // The local side of a pair is always this browser's own socket ("host"); the
+  // remote side proves the phone was reached through a STUN-derived address.
+  check('connected without the LAN path, over STUN-derived addresses', ['srflx', 'prflx'].includes(pair.remote), pair);
+  await phone2.until(`/^Link: /.test(document.querySelector('#pathChip').textContent) && !/not connected/.test(document.querySelector('#pathChip').textContent)`, 'link chip');
+  check('phone shows the link path', true, await phone2.text('#pathChip'));
+  const padC = await phone2.center('#trackpad');
+  lines = await bridgeLines('server', () => phone2.tap(padC.x, padC.y));
+  check('tap over the STUN-derived link reaches the bridge', lines.includes('mouse left down') && lines.includes('mouse left up'), lines);
+  const mode = await host2.eval(`(() => { document.querySelector('[data-video-mode="detail"]').click(); return window.__connections.at(-1).getSenders().find((s) => s.track && s.track.kind === 'video').track.contentHint; })()`);
+  check('Sharp switch sets contentHint=detail', mode === 'detail', mode);
 }
 
 main()

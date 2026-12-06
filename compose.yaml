@@ -17,6 +17,10 @@ services:
       # Optional HTTPS: paths inside the container, e.g. /certs/key.pem and /certs/cert.pem.
       HTTPS_KEY: ${HTTPS_KEY:-}
       HTTPS_CERT: ${HTTPS_CERT:-}
+      # Set by scripts/start-docker.ps1 when Tailscale is signed in: the PC's
+      # Tailscale address (for WebRTC) and the https://<pc>.<tailnet>.ts.net URL.
+      TAILSCALE_IP: ${TAILSCALE_IP:-}
+      TAILSCALE_URL: ${TAILSCALE_URL:-}
     volumes:
       # Certificates stay on the host and are mounted read-only (never baked into the image).
       - ${CERT_DIR:-./certs}:/certs:ro

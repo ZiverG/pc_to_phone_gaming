@@ -50,3 +50,10 @@ h1,h2,p { margin-top:0; }h1 { font-size:clamp(35px,5.1vw,62px); line-height:1.02
 .chip[data-state="off"]{color:#ffc2cd;border-color:rgba(255,108,132,.35)}
 .chip[data-state="off"]::before{background:var(--danger)}
 .chip-reason{margin:-3px 3px 10px;color:#ffc2cd;font-size:11px;line-height:1.45}
+.lan-address small{flex:none;padding-left:11px;color:var(--muted);font:500 9px 'DM Mono',monospace;text-transform:uppercase;letter-spacing:.06em}
+.tailscale-address{margin-top:8px}
+.host-toolbar .link-path{color:#b9ffda}
+.host-toolbar .link-path:empty{display:none}
+.video-mode{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.video-mode button{border:0;background:transparent;color:var(--muted);padding:10px 11px;font-size:12px;font-weight:600}
+.video-mode button.active{background:#202a49;color:var(--ink)}

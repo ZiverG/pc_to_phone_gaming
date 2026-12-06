@@ -9,6 +9,8 @@
     "dev": "node --watch server.js",
     "agent": "node host/input-agent.js",
     "docker:up": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/start-docker.ps1",
+    "tailscale": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/tailscale-setup.ps1",
+    "test": "node --test test/server.test.js",
     "test:e2e": "node test/e2e-input.js"
   },
   "engines": {

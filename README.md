@@ -39,8 +39,9 @@ Phone input is passed to Windows automatically: the server's built-in input brid
 (or `npm run docker:up`). The launcher:
 
 1. finds this PC's LAN address and prints the phone address,
-2. starts the **Windows input agent** in its own window (installing Node dependencies first if needed). Docker's Linux container cannot press keys or move the mouse on Windows, so this agent does it,
-3. builds and starts the container with Docker Compose.
+2. if Tailscale is signed in, publishes the app in your tailnet for use away from home (see [Use it away from home](#use-it-away-from-home-tailscale); skip with `-NoTailscale`),
+3. starts the **Windows input agent** in its own window (installing Node dependencies first if needed). Docker's Linux container cannot press keys or move the mouse on Windows, so this agent does it,
+4. builds and starts the container with Docker Compose.
 
 Open `http://localhost:3000` on the PC and the printed address on the phone. Press `Ctrl+C` to stop Compose; the launcher then also stops the agent it started. With `-Detached` everything keeps running in the background; close the agent's window to stop it, and run `docker --context desktop-linux compose down` to remove the container.
 
@@ -49,6 +50,29 @@ If you start the container another way, run the agent yourself in a second termi
 Windows will normally ask whether Node may communicate on private networks; allow **Private networks** so the phone can reach it.
 
 Settings such as `PUBLIC_URL`, `HTTPS_KEY`, and `HTTPS_CERT` can be put in a `.env` file in the project folder (see `.env.example`). Real environment variables take precedence.
+
+## Use it away from home (Tailscale)
+
+With [Tailscale](https://tailscale.com) on the PC and the phone, the phone can view and control the PC from anywhere (for example on mobile data) without opening anything to the internet.
+
+One-time setup:
+
+1. Install Tailscale on the PC and on the phone, and sign in on both with the same account.
+2. In the Tailscale admin console, under **DNS**, keep **MagicDNS** on and enable **HTTPS Certificates**. This records the PC's tailnet name (like `desktop-abc.tail1234.ts.net`) in public certificate-transparency logs.
+3. Start the app with `.\scripts\start-docker.ps1` (with `npm start`, run `npm run tailscale` once instead). This:
+   - publishes the app inside your tailnet as `https://<pc>.<tailnet>.ts.net` with `tailscale serve`. It stays set up, so the address never changes;
+   - adds one Windows Firewall rule (Windows asks for permission once) so the phone can reach a small STUN responder on UDP 3478, from Tailscale addresses only. This is what lets the video connect directly across Tailscale.
+4. On the phone, with Tailscale on, open the printed `https://…ts.net` address, choose **Phone remote**, and enter the code.
+
+The PC page lists both phone addresses (**Same Wi-Fi** and **Anywhere**), and both screens show the link in use: `Link: Local network` or `Link: Tailscale`.
+
+- The `https://` address makes the phone page a secure page, so a Bluetooth controller paired to the phone works over Tailscale (no mkcert needed).
+- **Smooth / Sharp** (PC page toolbar) chooses what the video keeps when bandwidth runs short: the frame rate (Smooth, default, best for games) or full resolution (Sharp, best for text).
+- Streaming uses several megabits per second, so watch your mobile data. If the link is slow, `tailscale ping <phone>` shows whether Tailscale found a direct path or relays the traffic.
+- On the PC itself, keep opening `http://localhost:3000`.
+- If you sign in to Tailscale after starting the app, start it again.
+- To undo: `tailscale serve reset`, and in an administrator PowerShell `Remove-NetFirewallRule -DisplayName 'LAN Screen Controller STUN (Tailscale)'`.
+- Advanced: `TAILSCALE_IP` and `TAILSCALE_URL` override what is detected (the Docker launcher sets them for the container); `STUN_RESPONDER=0` turns the STUN responder off.
 
 ## Is my input reaching Windows?
 
@@ -73,6 +97,8 @@ Both screens show it:
 | Works on the desktop but not in one game/app | That window runs as administrator; Windows blocks input to it. The PC page shows this warning. Start the agent (or `npm start`) from an administrator terminal. |
 | Input stops when the PC is locked or a UAC prompt is open | Windows blocks all injected input there; unlock the PC / answer the prompt on the PC. |
 | Phone: `PC input: ON`, but nothing happens | Use **Test Windows input** on the PC page; if it fails, the message says why. |
+| Over Tailscale the page loads, but video never connects | Run `npm run tailscale` and accept the firewall prompt, and make sure the app was started after signing in to Tailscale. |
+| No **Anywhere** address on the PC page | Tailscale isn't signed in on the PC, or HTTPS isn't enabled for the tailnet yet; the launcher prints which. |
 
 Keep the PC page open (it may be minimized); closing it stops sharing and input.
 
@@ -133,13 +159,15 @@ Web pages cannot create a Windows Xbox controller on their own. For games that a
 
 ## Testing
 
-`npm run test:e2e` runs the real server and agent with the bridge in dry-run mode and drives two headless Chrome/Edge browsers (a PC host page and an emulated phone) through every input type, both input paths, auto-connect, and agent restarts. It never injects real input and refuses to run while a real agent is running. Requires Windows with Chrome or Edge (`CHROME_PATH` to override).
+- `npm test` (a few seconds, no browser): the STUN responder, the Tailscale endpoints, and that phones relayed by `tailscale serve` can never drive Windows input.
+- `npm run test:e2e` runs the real server and agent with the bridge in dry-run mode and drives headless Chrome/Edge browsers (a PC host page and an emulated phone) through every input type, both input paths, auto-connect, agent restarts, and a phone on "another network" (no LAN path, as over Tailscale). It never injects real input and refuses to run while a real agent is running. Requires Windows with Chrome or Edge (`CHROME_PATH` to override).
 
 ## Security and limitations
 
 - Use only a trusted LAN. Anyone who learns the active pairing code and can reach this server can request a connection. Failed code attempts are rate-limited per device.
 - A host always chooses the capture source locally; phone users cannot start capture themselves.
-- Only a page opened on the PC itself can turn on Windows input; LAN devices cannot drive the input bridge or agent directly.
+- Only a page opened on the PC itself can turn on Windows input; LAN devices cannot drive the input bridge or agent directly, and neither can phones relayed by `tailscale serve`.
+- Over Tailscale the app is published only inside your tailnet (not on the internet); every device in the tailnet can open the page, and the pairing code is still required.
 - The pairing code and room disappear when the server stops or both sides have been disconnected for 30 seconds.
 - For internet use, add HTTPS plus authenticated signaling and a TURN server. Do not expose this development server directly to the internet.
 - Display capture and mobile autoplay policies are browser controlled. Keep the host tab open while streaming.
@@ -152,6 +180,10 @@ public/                    Single-page PC host + mobile remote UI
 host/input-bridge.ps1      Persistent Windows keyboard/mouse bridge (SendInput)
 host/bridge-process.js     Starts the bridge and validates input events (shared)
 host/input-agent.js        Loopback-only agent for Docker and Windows desktop input
-scripts/start-docker.ps1   Docker launcher (LAN address, input agent, optional HTTPS)
+host/stun-server.js        STUN responder on the PC's Tailscale address (WebRTC over Tailscale)
+host/tailscale.js          Tailscale address / published-URL helpers
+scripts/start-docker.ps1   Docker launcher (LAN address, Tailscale, input agent, optional HTTPS)
+scripts/tailscale-setup.ps1  Publishes the app in your tailnet + firewall rule for STUN
+test/server.test.js        Fast tests (npm test)
 test/e2e-input.js          End-to-end input test (dry run, headless browsers)
 ```
